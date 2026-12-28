@@ -9,6 +9,8 @@ TABLE_NAME = "corner_bets"
 BET_COLUMNS = [
     "id",
     "created_at",
+    "bet_source",
+    "match_key",
     "match_date",
     "kickoff_hkt",
     "league",
@@ -137,6 +139,50 @@ def _ensure_local_store():
         st.session_state["local_next_id"] = 1
 
 
+def make_match_key(league: str, match_date: str, home_team: str, away_team: str) -> str:
+    """Deterministic fixture key used for auto-bet idempotency."""
+    def _clean_part(val) -> str:
+        return str(val or "").strip()
+
+    return f"{_clean_part(league)}|{_clean_part(match_date)}|{_clean_part(home_team)}|{_clean_part(away_team)}"
+
+
+def _normalize_bets_df(df: pd.DataFrame) -> pd.DataFrame:
+    for col in BET_COLUMNS:
+        if col not in df.columns:
+            df[col] = None
+    out = df[BET_COLUMNS].copy()
+    if not out.empty:
+        out["bet_source"] = (
+            out["bet_source"]
+            .where(out["bet_source"].notna() & (out["bet_source"].astype(str).str.strip() != ""), "manual_hkjc")
+            .astype(str)
+        )
+    return out
+
+
+def get_logged_auto_match_keys(existing_df: pd.DataFrame) -> set[str]:
+    """Return deterministic match keys already logged in the Auto Model Book."""
+    if existing_df.empty:
+        return set()
+    auto_df = existing_df[existing_df["bet_source"].fillna("manual_hkjc").astype(str) == "auto_pinnacle"]
+    keys = set()
+    for _, row in auto_df.iterrows():
+        mk = row.get("match_key")
+        if pd.notna(mk) and str(mk).strip():
+            keys.add(str(mk).strip())
+        else:
+            keys.add(
+                make_match_key(
+                    row.get("league", ""),
+                    row.get("match_date", ""),
+                    row.get("home_team", ""),
+                    row.get("away_team", ""),
+                )
+            )
+    return keys
+
+
 def load_bets() -> tuple[pd.DataFrame, str | None]:
     """Load all bets from Supabase, or fallback to local session state. Returns (df, error_msg)."""
     url, key = _get_supabase_creds()
@@ -151,10 +197,7 @@ def load_bets() -> tuple[pd.DataFrame, str | None]:
             if resp.status_code == 200:
                 rows = resp.json()
                 df = pd.DataFrame(rows)
-                for col in BET_COLUMNS:
-                    if col not in df.columns:
-                        df[col] = None
-                return df[BET_COLUMNS], None
+                return _normalize_bets_df(df), None
             err = f"Supabase read error ({resp.status_code}): {resp.text[:220]}"
         except Exception as e:
             err = f"Supabase connection issue (showing local session): {e}"
@@ -163,55 +206,139 @@ def load_bets() -> tuple[pd.DataFrame, str | None]:
 
     _ensure_local_store()
     df = pd.DataFrame(st.session_state["local_bets"])
-    for col in BET_COLUMNS:
-        if col not in df.columns:
-            df[col] = None
-    return df[BET_COLUMNS], err
+    return _normalize_bets_df(df), err
 
 
 def bet_exists(existing_df: pd.DataFrame, record: dict) -> bool:
-    """Prevent duplicate bets on the exact same match, side, and line."""
+    """
+    Prevent duplicate bets within the same book (bet_source).
+    - auto_pinnacle: blocked if match_key already exists (matches DB partial unique index).
+    - manual_hkjc: blocked if exact same (match_date, home_team, away_team, bet_side, line) exists.
+    """
     if existing_df.empty:
         return False
+
+    src = str(record.get("bet_source") or "manual_hkjc").strip()
+    scoped = existing_df[existing_df["bet_source"].fillna("manual_hkjc").astype(str) == src]
+    if scoped.empty:
+        return False
+
+    if src == "auto_pinnacle":
+        mk = str(record.get("match_key") or "").strip()
+        if not mk:
+            mk = make_match_key(
+                record.get("league", ""),
+                record.get("match_date", ""),
+                record.get("home_team", ""),
+                record.get("away_team", ""),
+            )
+        return mk in get_logged_auto_match_keys(scoped)
+
     m = (
-        (existing_df["match_date"].astype(str) == str(record.get("match_date", "")))
-        & (existing_df["home_team"].astype(str) == str(record.get("home_team", "")))
-        & (existing_df["away_team"].astype(str) == str(record.get("away_team", "")))
-        & (existing_df["bet_side"].astype(str) == str(record.get("bet_side", "")))
-        & (pd.to_numeric(existing_df["line"], errors="coerce") == float(record.get("line", 0)))
+        (scoped["match_date"].astype(str) == str(record.get("match_date", "")))
+        & (scoped["home_team"].astype(str) == str(record.get("home_team", "")))
+        & (scoped["away_team"].astype(str) == str(record.get("away_team", "")))
+        & (scoped["bet_side"].astype(str) == str(record.get("bet_side", "")))
+        & (pd.to_numeric(scoped["line"], errors="coerce") == float(record.get("line", 0)))
     )
     return bool(m.any())
 
 
 def insert_bets(records: list[dict]) -> tuple[int, str]:
-    """Insert one or more bet records. Returns (count_inserted, message)."""
+    """Insert one or more bet records, enforcing auto_pinnacle match_key uniqueness."""
     if not records:
         return 0, "No bets to record."
 
-    cleaned_rows = [_clean_record(r, drop_id=True) for r in records]
+    cleaned_rows = []
+    for r in records:
+        row = _clean_record(r, drop_id=True)
+        src = str(row.get("bet_source") or "manual_hkjc").strip() or "manual_hkjc"
+        row["bet_source"] = src
+        if not row.get("match_key"):
+            row["match_key"] = make_match_key(
+                row.get("league", ""),
+                row.get("match_date", ""),
+                row.get("home_team", ""),
+                row.get("away_team", ""),
+            )
+        cleaned_rows.append(row)
+
     url, key = _get_supabase_creds()
 
     if url and key:
-        try:
-            resp = requests.post(
-                f"{url}/rest/v1/{TABLE_NAME}",
-                headers=_headers(key),
-                json=cleaned_rows,
-                timeout=15,
-            )
-            if resp.status_code in (200, 201):
-                return len(cleaned_rows), f"Saved {len(cleaned_rows)} bet(s) to Supabase Cloud DB."
-            return 0, f"Supabase insert failed ({resp.status_code}): {resp.text[:220]}"
-        except Exception as e:
-            return 0, f"Supabase insert error: {e}"
+        auto_rows = [r for r in cleaned_rows if r["bet_source"] == "auto_pinnacle"]
+        manual_rows = [r for r in cleaned_rows if r["bet_source"] != "auto_pinnacle"]
+        inserted = 0
+        skipped_dupes = 0
+        errors = []
+
+        if manual_rows:
+            try:
+                resp = requests.post(
+                    f"{url}/rest/v1/{TABLE_NAME}",
+                    headers=_headers(key),
+                    json=manual_rows,
+                    timeout=15,
+                )
+                if resp.status_code in (200, 201):
+                    inserted += len(manual_rows)
+                else:
+                    errors.append(f"manual insert failed ({resp.status_code}): {resp.text[:180]}")
+            except Exception as e:
+                errors.append(f"manual insert error: {e}")
+
+        # PostgREST cannot target a partial unique index with on_conflict, so insert auto rows individually
+        # and treat HTTP 409 / PG 23505 as a safe idempotent skip.
+        for row in auto_rows:
+            try:
+                resp = requests.post(
+                    f"{url}/rest/v1/{TABLE_NAME}",
+                    headers=_headers(key),
+                    json=row,
+                    timeout=15,
+                )
+                if resp.status_code in (200, 201):
+                    inserted += 1
+                elif resp.status_code == 409 or "23505" in resp.text:
+                    skipped_dupes += 1
+                else:
+                    errors.append(f"auto insert failed ({resp.status_code}): {resp.text[:180]}")
+            except Exception as e:
+                errors.append(f"auto insert error: {e}")
+
+        parts = []
+        if inserted > 0:
+            parts.append(f"Saved {inserted} bet(s) to Supabase Cloud DB.")
+        if skipped_dupes > 0:
+            parts.append(f"Blocked {skipped_dupes} duplicate auto bet(s) via DB lock.")
+        if errors:
+            parts.append(" | ".join(errors))
+        return inserted, " ".join(parts) if parts else "No bets inserted."
 
     _ensure_local_store()
+    existing_auto_keys = {
+        str(x.get("match_key") or "").strip()
+        for x in st.session_state["local_bets"]
+        if str(x.get("bet_source") or "manual_hkjc") == "auto_pinnacle"
+    }
+    inserted = 0
+    skipped_dupes = 0
     for r in cleaned_rows:
+        if r["bet_source"] == "auto_pinnacle" and r["match_key"] in existing_auto_keys:
+            skipped_dupes += 1
+            continue
         r["id"] = st.session_state["local_next_id"]
         st.session_state["local_next_id"] += 1
         r["created_at"] = pd.Timestamp.utcnow().isoformat()
         st.session_state["local_bets"].insert(0, r)
-    return len(cleaned_rows), f"Saved {len(cleaned_rows)} bet(s) to local session."
+        if r["bet_source"] == "auto_pinnacle":
+            existing_auto_keys.add(r["match_key"])
+        inserted += 1
+
+    msg = f"Saved {inserted} bet(s) to local session."
+    if skipped_dupes > 0:
+        msg += f" Blocked {skipped_dupes} duplicate auto bet(s)."
+    return inserted, msg
 
 
 def update_bet(bet_id: int, updates: dict) -> tuple[bool, str]:

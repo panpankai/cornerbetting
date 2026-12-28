@@ -45,6 +45,7 @@ _LOG_FACT = gammaln(_K_GRID + 1.0)
 TEAM_NAME_ALIASES = {
     # EPL
     "manchester united": "Man United",
+    "manchester utd": "Man United",
     "man utd": "Man United",
     "manchester city": "Man City",
     "nottingham forest": "Nott'm Forest",
@@ -1105,3 +1106,393 @@ def fetch_upcoming_fixtures_and_odds(
 
     parsed.sort(key=lambda x: x["kickoff_hkt"])
     return parsed, meta
+
+
+# ============================================================
+# 8. Event Corner Odds (Auto Model Book) & HKJC Corner Fetch (Beta)
+# ============================================================
+
+HKJC_GQL_URL = "https://info.cld.hkjc.com/graphql/base/"
+
+# Verbatim minified queries matching HKJC's server-side query whitelist. Do NOT reformat whitespace.
+HKJC_ALL_MATCH_LIST_QUERY = "query allMatchList{timeOffset{fb}matches:matchList{id frontEndId matchDate kickOffTime status updateAt sequence esIndicatorEnabled homeTeam{id name_en name_ch}awayTeam{id name_en name_ch}tournament{id frontEndId nameProfileId sequence isInteractiveServiceAvailable code name_en name_ch}isInteractiveServiceAvailable inplayDelay venue{code name_en name_ch}tvChannels{code name_en name_ch}liveEvents{id code}featureStartTime featureMatchSequence poolInfo{normalPools inplayPools sellingPools ntsInfo entInfo definedPools ngsInfo{str name_en name_ch instNo}agsInfo{str name_en name_ch}}runningResult{homeScore awayScore corner homeCorner awayCorner}runningResultExtra{homeScore awayScore corner homeCorner awayCorner}adminOperation{remark{typ}}}}"
+
+HKJC_CHL_QUERY = "query matchList($startIndex:Int$endIndex:Int$startDate:String$endDate:String$matchIds:[String]$tournIds:[String]$fbOddsTypes:[FBOddsType]!$fbOddsTypesM:[FBOddsType]!$inplayOnly:Boolean$featuredMatchesOnly:Boolean$frontEndIds:[String]$earlySettlementOnly:Boolean$showAllMatch:Boolean){matches(startIndex:$startIndex endIndex:$endIndex startDate:$startDate endDate:$endDate matchIds:$matchIds tournIds:$tournIds fbOddsTypes:$fbOddsTypesM inplayOnly:$inplayOnly featuredMatchesOnly:$featuredMatchesOnly frontEndIds:$frontEndIds earlySettlementOnly:$earlySettlementOnly showAllMatch:$showAllMatch){id frontEndId matchDate kickOffTime status updateAt sequence esIndicatorEnabled homeTeam{id name_en name_ch}awayTeam{id name_en name_ch}tournament{id frontEndId nameProfileId isInteractiveServiceAvailable code name_en name_ch}isInteractiveServiceAvailable inplayDelay venue{code name_en name_ch}tvChannels{code name_en name_ch}liveEvents{id code}featureStartTime featureMatchSequence poolInfo{normalPools inplayPools sellingPools ntsInfo entInfo definedPools ngsInfo{str name_en name_ch instNo}agsInfo{str name_en name_ch}}runningResult{homeScore awayScore corner homeCorner awayCorner}runningResultExtra{homeScore awayScore corner homeCorner awayCorner}adminOperation{remark{typ}}foPools(fbOddsTypes:$fbOddsTypes){id status oddsType instNo inplay name_ch name_en updateAt expectedSuspendDateTime lines{lineId status condition main combinations{combId str status offerEarlySettlement currentOdds selections{selId str name_ch name_en}}}}}}"
+
+
+def _build_hkjc_variables(match_ids: list[str], start_index: int = 1, end_index: int = 25) -> dict:
+    return {
+        "startIndex": start_index,
+        "endIndex": end_index,
+        "startDate": None,
+        "endDate": None,
+        "matchIds": match_ids,
+        "tournIds": None,
+        "fbOddsTypes": ["CHL"],
+        "fbOddsTypesM": ["CHL"],
+        "inplayOnly": None,
+        "featuredMatchesOnly": False,
+        "frontEndIds": [],
+        "earlySettlementOnly": False,
+        "showAllMatch": False,
+    }
+
+
+def _parse_hkjc_line_condition(cond) -> float | None:
+    if cond is None:
+        return None
+    text = str(cond).strip()
+    if not text:
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        pass
+    # Handle Asian split corner lines such as "9.5/10.0" or "9.5 / 10"
+    parts = [p.strip() for p in re.split(r"[/,]", text) if p.strip()]
+    if len(parts) == 2:
+        try:
+            return 0.5 * (float(parts[0]) + float(parts[1]))
+        except ValueError:
+            return None
+    return None
+
+
+def _extract_hkjc_combo_side(combo: dict) -> str | None:
+    candidates = [combo.get("str"), combo.get("name"), combo.get("selId")]
+    sels = combo.get("selections")
+    if isinstance(sels, list):
+        for sel in sels:
+            if isinstance(sel, dict):
+                candidates.extend([sel.get("str"), sel.get("name_en"), sel.get("selId")])
+
+    for raw in candidates:
+        if raw is None:
+            continue
+        tok = str(raw).strip().upper()
+        if tok in ("H", "HI", "HIGH", "O", "OVER"):
+            return "H"
+        if tok in ("L", "LO", "LOW", "U", "UNDER"):
+            return "L"
+    return None
+
+
+def _parse_hkjc_matches(matches: list[dict], known_teams=None) -> list[dict]:
+    parsed = []
+    for m in matches:
+        raw_h = str((m.get("homeTeam") or {}).get("name_en", "")).strip()
+        raw_a = str((m.get("awayTeam") or {}).get("name_en", "")).strip()
+        if not raw_h or not raw_a:
+            continue
+
+        h_norm, h_ok = normalize_team_name(raw_h, known_teams)
+        a_norm, a_ok = normalize_team_name(raw_a, known_teams)
+        tourn_obj = m.get("tournament") or {}
+        tourn = str(tourn_obj.get("name_en", "")).strip()
+        tourn_code = str(tourn_obj.get("code", "")).strip()
+
+        chl_pools = [p for p in (m.get("foPools") or []) if p.get("oddsType") == "CHL"]
+        if not chl_pools:
+            continue
+        # Note: on HKJC, pool.inplay=True means the pool supports in-play betting (even pre-match).
+        # Prefer active SELLINGSTARTED pools and pre-event matches; do NOT reject pool.inplay=True.
+        chl_pools.sort(key=lambda p: (
+            str(p.get("status", "")).upper() != "SELLINGSTARTED",
+            str(p.get("status", "")).upper() == "SUSPENDED",
+        ))
+
+        picked = False
+        for pool in chl_pools:
+            lines = pool.get("lines") or []
+            if not lines:
+                continue
+            # Prefer main=True and AVAILABLE lines
+            ordered_lines = sorted(
+                lines,
+                key=lambda ln: (
+                    not (ln.get("main") is True or str(ln.get("main", "")).lower() == "true"),
+                    str(ln.get("status", "")).upper() != "AVAILABLE",
+                    str(ln.get("status", "")).upper() == "SUSPENDED",
+                ),
+            )
+            for line in ordered_lines:
+                cond_val = _parse_hkjc_line_condition(line.get("condition"))
+                if cond_val is None:
+                    continue
+                odds_map = {}
+                for combo in (line.get("combinations") or []):
+                    if str(combo.get("status", "AVAILABLE")).upper() == "SUSPENDED":
+                        continue
+                    side = _extract_hkjc_combo_side(combo)
+                    cur = combo.get("currentOdds")
+                    if side and cur is not None:
+                        try:
+                            ov = float(cur)
+                            if ov > 1.0:
+                                odds_map[side] = ov
+                        except (TypeError, ValueError):
+                            pass
+                if "H" in odds_map or "L" in odds_map:
+                    parsed.append({
+                        "match_id": m.get("id"),
+                        "match_status": m.get("status"),
+                        "tourn_code": tourn_code,
+                        "tournament": tourn,
+                        "kickoff_time": m.get("kickOffTime"),
+                        "raw_home": raw_h,
+                        "raw_away": raw_a,
+                        "home": h_norm,
+                        "away": a_norm,
+                        "matched": bool(h_ok and a_ok),
+                        "hkjc_line": float(cond_val),
+                        "hkjc_over": odds_map.get("H"),
+                        "hkjc_under": odds_map.get("L"),
+                    })
+                    picked = True
+                    break
+            if picked:
+                break
+    return parsed
+
+
+def fetch_hkjc_corners_beta(
+    known_teams=None,
+    custom_query: str | None = None,
+    batch_size: int = 20,
+    preevent_only: bool = True,
+) -> tuple[list[dict], str]:
+    """
+    2-step HKJC Corner Hi/Lo (CHL) fetcher via info.cld.hkjc.com/graphql/base/:
+      1. Call verbatim `allMatchList` to collect match IDs offering CHL pools.
+      2. Batch those `matchIds` into verbatim `matchList` (CHL) to pull main High/Low odds.
+    Pass `custom_query` (or set HKJC_GQL_QUERY in Streamlit secrets) only if HKJC rotates the template.
+    """
+    detail_query = (custom_query or "").strip() or HKJC_CHL_QUERY
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "Origin": "https://bet.hkjc.com",
+        "Referer": "https://bet.hkjc.com/",
+    }
+
+    def _post_gql(op_name: str, query_str: str, variables: dict):
+        r = requests.post(
+            HKJC_GQL_URL,
+            json={"operationName": op_name, "variables": variables, "query": query_str},
+            headers=headers,
+            timeout=15,
+        )
+        if r.status_code == 403:
+            return None, "Blocked by HKJC WAF (HTTP 403) — likely US cloud server IP geo-block."
+        if r.status_code == 400:
+            err_msg = ""
+            try:
+                errs = r.json().get("errors") or []
+                if errs:
+                    err_msg = f"{errs[0].get('message', '').strip()} ({len(errs)} error(s))"
+            except Exception:
+                err_msg = r.text[:180].strip()
+            return None, f"HKJC GraphQL query rejected (HTTP 400{': ' + err_msg if err_msg else ''})."
+        if r.status_code != 200:
+            return None, f"HKJC returned HTTP {r.status_code}: {r.text[:160]}"
+        data = r.json()
+        if data.get("errors"):
+            first_msg = str(data["errors"][0].get("message", "Unknown error"))
+            return None, f"HKJC GraphQL error ({op_name}): {first_msg}"
+        return data.get("data") or {}, None
+
+    try:
+        # Step 1: Collect match IDs that list CHL in definedPools or sellingPools
+        root_a, err_a = _post_gql("allMatchList", HKJC_ALL_MATCH_LIST_QUERY, {})
+        if err_a:
+            return [], err_a
+
+        all_listed = root_a.get("matches") or []
+        chl_ids = []
+        for m in all_listed:
+            if preevent_only and str(m.get("status", "")).upper() != "PREEVENT":
+                continue
+            pi = m.get("poolInfo") or {}
+            pools = set((pi.get("definedPools") or []) + (pi.get("sellingPools") or []))
+            if "CHL" in pools and m.get("id"):
+                chl_ids.append(str(m["id"]))
+
+        if not chl_ids:
+            return [], f"HKJC connected ({len(all_listed)} matches), but 0 upcoming matches currently list CHL pools."
+
+        # Step 2: Fetch full CHL foPools in batches of `batch_size`
+        detailed_matches = []
+        for i in range(0, len(chl_ids), batch_size):
+            batch = chl_ids[i : i + batch_size]
+            root_b, err_b = _post_gql(
+                "matchList",
+                detail_query,
+                _build_hkjc_variables(match_ids=batch, start_index=1, end_index=25),
+            )
+            if err_b:
+                return [], err_b
+            detailed_matches.extend(root_b.get("matches") or [])
+
+        parsed = _parse_hkjc_matches(detailed_matches, known_teams=known_teams)
+        return parsed, f"Fetched {len(parsed)} HKJC Corner Hi/Lo line(s) from {len(chl_ids)} CHL match(es)."
+    except Exception as e:
+        return [], f"HKJC connection failed: {type(e).__name__}: {e}"
+
+
+def fetch_event_corners_odds(
+    league_name: str,
+    event_id: str,
+    api_key: str,
+    regions: str = "eu",
+) -> tuple[dict | None, dict]:
+    """
+    Fetch alternate_totals_corners for one event via The Odds API v4.
+    Costs 1 credit per region. Prioritizes Pinnacle; falls back to regional median per line.
+    Returns ({"lines": {line: {"over": float, "under": float, "source": str}}, "source": str} | None, meta).
+    """
+    meta = {"remaining": None, "used": None, "last_cost": None, "error": None}
+    if not api_key:
+        meta["error"] = "No ODDS_API_KEY configured."
+        return None, meta
+    if league_name not in LEAGUE_CONFIG or not event_id:
+        meta["error"] = "Invalid league or event_id."
+        return None, meta
+
+    sport_key = LEAGUE_CONFIG[league_name]["odds_key"]
+    url = f"https://api.the-odds-api.com/v4/sports/{sport_key}/events/{event_id}/odds"
+    params = {
+        "apiKey": api_key.strip(),
+        "regions": regions,
+        "markets": "alternate_totals_corners",
+        "oddsFormat": "decimal",
+    }
+
+    try:
+        resp = requests.get(url, params=params, timeout=15)
+        meta["remaining"] = resp.headers.get("x-requests-remaining")
+        meta["used"] = resp.headers.get("x-requests-used")
+        meta["last_cost"] = resp.headers.get("x-requests-last")
+        if resp.status_code != 200:
+            meta["error"] = f"Odds API corners error {resp.status_code}: {resp.text[:160]}"
+            return None, meta
+        payload = resp.json()
+    except Exception as e:
+        meta["error"] = f"Odds API corners request failed: {e}"
+        return None, meta
+
+    bookmakers = payload.get("bookmakers") or []
+    pinn_lines = {}
+    all_lines = {}  # line -> {"over": [...], "under": [...]}
+
+    for bm in bookmakers:
+        bm_key = str(bm.get("key", "")).lower()
+        for mkt in (bm.get("markets") or []):
+            if mkt.get("key") != "alternate_totals_corners":
+                continue
+            by_pt = {}
+            for oc in (mkt.get("outcomes") or []):
+                nm = str(oc.get("name", "")).strip().lower()
+                pt = oc.get("point")
+                pr = oc.get("price")
+                if pt is None or pr is None:
+                    continue
+                try:
+                    pt_f = float(pt)
+                    pr_f = float(pr)
+                except (TypeError, ValueError):
+                    continue
+                if pr_f <= 1.0 or nm not in ("over", "under"):
+                    continue
+                by_pt.setdefault(pt_f, {})[nm] = pr_f
+
+            for pt_f, side_d in by_pt.items():
+                if "over" in side_d and "under" in side_d:
+                    if bm_key == "pinnacle":
+                        pinn_lines[pt_f] = {
+                            "over": round(side_d["over"], 3),
+                            "under": round(side_d["under"], 3),
+                            "source": "Pinnacle",
+                        }
+                    bucket = all_lines.setdefault(pt_f, {"over": [], "under": []})
+                    bucket["over"].append(side_d["over"])
+                    bucket["under"].append(side_d["under"])
+
+    if not pinn_lines and not all_lines:
+        return None, meta
+
+    merged = {}
+    for pt_f in sorted(set(pinn_lines.keys()).union(all_lines.keys())):
+        if pt_f in pinn_lines:
+            merged[pt_f] = pinn_lines[pt_f]
+        else:
+            merged[pt_f] = {
+                "over": round(float(np.median(all_lines[pt_f]["over"])), 3),
+                "under": round(float(np.median(all_lines[pt_f]["under"])), 3),
+                "source": f"{regions.upper()} Median",
+            }
+
+    overall_src = "Pinnacle" if (pinn_lines and len(pinn_lines) == len(merged)) else (
+        "Pinnacle + Median" if pinn_lines else f"{regions.upper()} Median"
+    )
+    return {"lines": merged, "source": overall_src}, meta
+
+
+def pick_best_corner_play(
+    mu_total: float,
+    kappa: float,
+    lines_dict: dict,
+    min_ev_threshold: float = 3.0,
+    flat_unit: float = 100.0,
+    bankroll: float = 2000.0,
+    sizing_mode: str = "EV Tiers",
+    min_line: float = 6.5,
+    max_line: float = 14.5,
+) -> dict | None:
+    """
+    Evaluate all available corner O/U lines and return the single best +EV play
+    (capped to reasonable liquid lines [min_line, max_line] to avoid extreme tails).
+    """
+    best = None
+    for line_val, info in sorted(lines_dict.items()):
+        ln = float(line_val)
+        if ln < min_line or ln > max_line:
+            continue
+        p_o, p_u, p_push = PolyUNegBinCornerModel.prob_ou(mu_total, kappa, ln)
+        for side, prob, odds in (
+            ("Over", p_o, float(info["over"])),
+            ("Under", p_u, float(info["under"])),
+        ):
+            if odds <= 1.01:
+                continue
+            ev_pct = calculate_ev(prob, odds, p_push)
+            staking = calculate_staking(
+                prob,
+                odds,
+                ev_pct,
+                push_prob=p_push,
+                flat_unit=flat_unit,
+                bankroll=bankroll,
+                sizing_mode=sizing_mode,
+                min_ev_threshold=min_ev_threshold,
+            )
+            if not staking["is_play"]:
+                continue
+            cand = {
+                "bet_side": side,
+                "line": ln,
+                "odds": odds,
+                "model_prob": round(prob * 100.0, 1),
+                "model_ev_pct": round(ev_pct, 2),
+                "confidence_tier": staking["confidence_tier"],
+                "kelly_pct": staking["kelly_pct"],
+                "flat_stake": staking["flat_stake"],
+                "conf_stake": staking["conf_stake"],
+                "source": info.get("source", "EU Market"),
+                "_sort_key": (ev_pct, -abs(ln - mu_total)),
+            }
+            if best is None or cand["_sort_key"] > best["_sort_key"]:
+                best = cand
+
+    if best is not None:
+        best.pop("_sort_key", None)
+    return best

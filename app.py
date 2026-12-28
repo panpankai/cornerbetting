@@ -6,22 +6,28 @@ from db import (
     bet_exists,
     check_cloud_connection,
     delete_bet,
+    get_logged_auto_match_keys,
     insert_bets,
     load_bets,
+    make_match_key,
     update_bet,
 )
 from model import (
+    HKT_TZ,
     LEAGUE_CONFIG,
     calculate_ev,
     calculate_staking,
     extract_tg_sup,
     fetch_all_football_data,
+    fetch_event_corners_odds,
+    fetch_hkjc_corners_beta,
     fetch_latest_results_fresh,
     fetch_upcoming_fixtures_and_odds,
     find_match_result_for_bet,
     get_team_venue_stats,
     grade_bet_outcome,
     now_hkt,
+    pick_best_corner_play,
     train_polyu_bundle,
 )
 
@@ -41,6 +47,15 @@ if "hkjc_inputs" not in st.session_state:
 if "odds_api_meta" not in st.session_state:
     st.session_state["odds_api_meta"] = {}
 
+if "hkjc_fetch_status" not in st.session_state:
+    st.session_state["hkjc_fetch_status"] = None
+
+if "hkjc_last_preview" not in st.session_state:
+    st.session_state["hkjc_last_preview"] = []
+
+if "auto_scan_report" not in st.session_state:
+    st.session_state["auto_scan_report"] = {}
+
 
 # ============================================================
 # Sidebar Controls
@@ -58,10 +73,13 @@ horizon_days = st.sidebar.slider("Fixture Horizon (Days)", 1, 14, 7, 1)
 
 st.sidebar.markdown("---")
 api_key = ""
+hkjc_gql_query = ""
 try:
     api_key = str(st.secrets.get("ODDS_API_KEY", "")).strip()
+    hkjc_gql_query = str(st.secrets.get("HKJC_GQL_QUERY", "")).strip()
 except Exception:
     api_key = ""
+    hkjc_gql_query = ""
 
 if not api_key:
     api_key = st.sidebar.text_input("The Odds API Key", type="password").strip()
@@ -121,7 +139,7 @@ tab_slate, tab_calc, tab_ledger, tab_diag = st.tabs([
 with tab_slate:
     st.subheader(f"Upcoming {selected_league} Fixtures — Fair Odds & Inline HKJC EV Scanner")
 
-    fc1, fc2 = st.columns([2, 3])
+    fc1, fc2, fc3 = st.columns([1.8, 1.8, 2.4])
     with fc1:
         if st.button(
             f"Fetch Upcoming {selected_league} Fixtures (2 credits)",
@@ -142,6 +160,48 @@ with tab_slate:
                     if not fx_list:
                         st.info(f"No upcoming {selected_league} matches in the next {horizon_days} days.")
     with fc2:
+        if st.button("Auto-Fetch HKJC Corners (Beta)", width="stretch"):
+            known_lg_teams = list(team_stats.get(selected_league, {}).keys())
+            with st.spinner("Testing HKJC GraphQL Corner Hi/Lo (CHL) feed..."):
+                hkjc_rows, hkjc_msg = fetch_hkjc_corners_beta(
+                    known_teams=known_lg_teams,
+                    custom_query=hkjc_gql_query or None,
+                )
+            if not hkjc_rows:
+                st.session_state["hkjc_last_preview"] = []
+                level = "warning" if ("403" in hkjc_msg or "400" in hkjc_msg or "schema" in hkjc_msg.lower()) else "info"
+                st.session_state["hkjc_fetch_status"] = (level, hkjc_msg)
+            else:
+                st.session_state["hkjc_last_preview"] = hkjc_rows
+                loaded_fx = st.session_state["fixtures_by_league"].get(selected_league, [])
+                matched_cnt = 0
+                if loaded_fx:
+                    fx_lookup = {}
+                    for fx in loaded_fx:
+                        fx_lookup.setdefault((fx["home_team"], fx["away_team"]), []).append(fx)
+                    for row in hkjc_rows:
+                        cands = fx_lookup.get((row["home"], row["away"]), [])
+                        if not cands:
+                            continue
+                        target_fx = cands[0]
+                        st.session_state["hkjc_inputs"][target_fx["event_id"]] = {
+                            "line": float(row["hkjc_line"]),
+                            "over": float(row["hkjc_over"]) if row.get("hkjc_over") else np.nan,
+                            "under": float(row["hkjc_under"]) if row.get("hkjc_under") else np.nan,
+                        }
+                        matched_cnt += 1
+                    st.session_state["hkjc_fetch_status"] = (
+                        "success" if matched_cnt > 0 else "info",
+                        f"{hkjc_msg} Matched {matched_cnt} of {len(loaded_fx)} loaded {selected_league} fixture(s).",
+                    )
+                    if matched_cnt > 0:
+                        st.rerun()
+                else:
+                    st.session_state["hkjc_fetch_status"] = (
+                        "success",
+                        f"{hkjc_msg} Load upcoming fixtures above to auto-fill the EV table.",
+                    )
+    with fc3:
         meta_cur = st.session_state["odds_api_meta"].get(selected_league, {})
         if meta_cur.get("remaining") is not None:
             st.caption(
@@ -151,11 +211,30 @@ with tab_slate:
             )
         else:
             st.caption(
-                "Click **Fetch Upcoming Fixtures** to load real schedules and Pinnacle/EU 1X2 & Goals odds (2 credits). "
-                "Then enter HKJC corner lines/odds inline to unlock real +EV signals."
+                "Click **Fetch Upcoming Fixtures** to load schedules & Pinnacle/EU 1X2/Goals odds (2 credits). "
+                "**Auto-Fetch HKJC Corners (Beta)** uses 0 Odds API credits."
             )
 
+    if st.session_state["hkjc_fetch_status"]:
+        lvl, msg = st.session_state["hkjc_fetch_status"]
+        if lvl == "success":
+            st.success(msg)
+        elif lvl == "warning":
+            st.warning(msg)
+        else:
+            st.info(msg)
+
     fixtures = st.session_state["fixtures_by_league"].get(selected_league, [])
+
+    if not fixtures and st.session_state["hkjc_last_preview"]:
+        with st.expander(f"Preview Fetched HKJC CHL Lines ({len(st.session_state['hkjc_last_preview'])})", expanded=True):
+            st.dataframe(
+                pd.DataFrame(st.session_state["hkjc_last_preview"])[
+                    ["tournament", "raw_home", "raw_away", "hkjc_line", "hkjc_over", "hkjc_under"]
+                ],
+                width="stretch",
+                hide_index=True,
+            )
 
     if not fixtures:
         st.info(f"No {selected_league} fixtures loaded yet. Click the Fetch button above (or adjust Fixture Horizon in the sidebar).")
@@ -244,6 +323,8 @@ with tab_slate:
 
             if staking["is_play"]:
                 recordable_picks.append({
+                    "bet_source": "manual_hkjc",
+                    "match_key": make_match_key(selected_league, fx["match_date"], h_team, a_team),
                     "match_date": fx["match_date"],
                     "kickoff_hkt": fx["kickoff_hkt"],
                     "league": selected_league,
@@ -262,7 +343,7 @@ with tab_slate:
                     "flat_stake": staking["flat_stake"],
                     "conf_stake": staking["conf_stake"],
                     "status": "Pending",
-                    "notes": f"Slate ({fx['odds_source']})",
+                    "notes": f"HKJC Slate ({fx['odds_source']})",
                 })
 
         df_slate = pd.DataFrame(slate_rows)
@@ -329,7 +410,163 @@ with tab_slate:
             if st.button("Clear HKJC Inputs", width="stretch"):
                 for ev_id in event_ids:
                     st.session_state["hkjc_inputs"].pop(ev_id, None)
+                st.session_state["hkjc_fetch_status"] = None
                 st.rerun()
+
+        st.markdown("---")
+        with st.expander("Auto Model Book Scanner — Pinnacle/EU Corners (1 credit / match / region)", expanded=False):
+            st.caption(
+                "Scans `alternate_totals_corners` per event inside the kickoff window and logs the best "
+                f"`+EV ≥ {min_ev_threshold:.1f}%` bet straight into **Auto Model Book (`auto_pinnacle`)**. "
+                "Already-logged `match_key`s are skipped **before** calling the API to save credits and prevent double-betting."
+            )
+            ac1, ac2 = st.columns([2, 1])
+            with ac1:
+                win_min, win_max = st.slider(
+                    "Kickoff Lock-In Window (hours from now)",
+                    min_value=0,
+                    max_value=168,
+                    value=(2, 24),
+                    step=1,
+                    key=f"auto_win_{selected_league}",
+                )
+            with ac2:
+                corner_regions = st.selectbox(
+                    "Odds API Region(s)",
+                    ["eu", "eu,uk"],
+                    index=0,
+                    help="eu = 1 credit/match (Pinnacle priority). eu,uk = 2 credits/match.",
+                    key=f"auto_reg_{selected_league}",
+                )
+            credit_per_match = len([r for r in corner_regions.split(",") if r.strip()])
+
+            existing_auto_df, _ = load_bets()
+            logged_auto_keys = get_logged_auto_match_keys(existing_auto_df)
+            now_local = now_hkt()
+
+            in_window = []
+            already_logged = 0
+            for fx in fixtures:
+                mk = make_match_key(selected_league, fx["match_date"], fx["home_team"], fx["away_team"])
+                ko_dt = pd.to_datetime(fx["kickoff_hkt"], errors="coerce")
+                if pd.isna(ko_dt):
+                    continue
+                if ko_dt.tzinfo is None:
+                    ko_dt = ko_dt.tz_localize(HKT_TZ)
+                hrs_away = (ko_dt.to_pydatetime() - now_local).total_seconds() / 3600.0
+                if win_min <= hrs_away <= win_max:
+                    if mk in logged_auto_keys:
+                        already_logged += 1
+                    else:
+                        in_window.append((fx, mk, hrs_away))
+
+            est_credits = len(in_window) * credit_per_match
+            st.caption(
+                f"In window ({win_min}h–{win_max}h): **{len(in_window) + already_logged}** match(es) | "
+                f"Already locked in Auto Book (skipped, 0 credits): **{already_logged}** | "
+                f"Eligible to scan: **{len(in_window)}** (**{est_credits} credit(s)**)."
+            )
+
+            if st.button(
+                f"Run Auto-Scan ({len(in_window)} match(es), {est_credits} credits)",
+                disabled=(not bool(api_key) or len(in_window) == 0),
+                width="stretch",
+                key=f"auto_scan_btn_{selected_league}",
+            ):
+                report_rows = []
+                to_insert = []
+                last_rem = None
+                with st.spinner(f"Scanning alternate corner totals for {len(in_window)} match(es)..."):
+                    for fx, mk, hrs_away in in_window:
+                        h_team, a_team = fx["home_team"], fx["away_team"]
+                        c_data, c_meta = fetch_event_corners_odds(
+                            selected_league, fx["event_id"], api_key, regions=corner_regions
+                        )
+                        if c_meta.get("remaining") is not None:
+                            last_rem = c_meta["remaining"]
+                            st.session_state["odds_api_meta"].setdefault(selected_league, {}).update({
+                                "remaining": c_meta["remaining"],
+                                "last_cost": c_meta.get("last_cost"),
+                                "fetched_at": now_hkt().strftime("%Y-%m-%d %H:%M HKT"),
+                            })
+                        if c_meta.get("error"):
+                            report_rows.append({"Match": f"{h_team} vs {a_team}", "Result": f"Error: {c_meta['error']}"})
+                            continue
+                        if not c_data:
+                            report_rows.append({"Match": f"{h_team} vs {a_team}", "Result": "No corner odds available"})
+                            continue
+
+                        tg, sup = extract_tg_sup(
+                            [fx["odds_h"], fx["odds_d"], fx["odds_a"]],
+                            [fx["odds_o"], fx["odds_u"]],
+                            goal_line=fx["goal_line"],
+                        )
+                        h_for, h_ag, _, _ = get_team_venue_stats(team_stats, league_defaults, selected_league, h_team, side="H")
+                        a_for, a_ag, _, _ = get_team_venue_stats(team_stats, league_defaults, selected_league, a_team, side="A")
+                        pred = model.predict_fixture(encoder, selected_league, tg, sup, h_for, h_ag, a_for, a_ag)
+
+                        play = pick_best_corner_play(
+                            pred["mu_total"],
+                            pred["kappa"],
+                            c_data["lines"],
+                            min_ev_threshold=min_ev_threshold,
+                            flat_unit=flat_unit,
+                            bankroll=bankroll,
+                            sizing_mode=sizing_mode,
+                        )
+                        if not play:
+                            report_rows.append({
+                                "Match": f"{h_team} vs {a_team}",
+                                "Result": f"PASS (Exp {pred['mu_total']:.2f}, Src: {c_data['source']})",
+                            })
+                            continue
+
+                        to_insert.append({
+                            "bet_source": "auto_pinnacle",
+                            "match_key": mk,
+                            "match_date": fx["match_date"],
+                            "kickoff_hkt": fx["kickoff_hkt"],
+                            "league": selected_league,
+                            "home_team": h_team,
+                            "away_team": a_team,
+                            "bet_side": play["bet_side"],
+                            "line": play["line"],
+                            "odds": play["odds"],
+                            "model_exp_corners": round(pred["mu_total"], 2),
+                            "model_prob": play["model_prob"],
+                            "model_ev_pct": play["model_ev_pct"],
+                            "tg": round(tg, 2),
+                            "sup": round(sup, 2),
+                            "confidence_tier": play["confidence_tier"],
+                            "kelly_pct": play["kelly_pct"],
+                            "flat_stake": play["flat_stake"],
+                            "conf_stake": play["conf_stake"],
+                            "status": "Pending",
+                            "notes": f"Auto ({play['source']}, {hrs_away:.1f}h pre-KO)",
+                        })
+                        report_rows.append({
+                            "Match": f"{h_team} vs {a_team}",
+                            "Result": f"LOG {play['bet_side']} {play['line']} @ {play['odds']:.2f} ({play['model_ev_pct']:+.2f}% EV, {play['source']})",
+                        })
+
+                inserted_cnt = 0
+                if to_insert:
+                    inserted_cnt, insert_msg = insert_bets(to_insert)
+                else:
+                    insert_msg = "No new +EV auto bets triggered."
+
+                st.session_state["auto_scan_report"][selected_league] = {
+                    "msg": insert_msg + (f" | API credits left: {last_rem}" if last_rem is not None else ""),
+                    "rows": report_rows,
+                }
+                if inserted_cnt > 0:
+                    st.success(st.session_state["auto_scan_report"][selected_league]["msg"])
+                else:
+                    st.info(st.session_state["auto_scan_report"][selected_league]["msg"])
+
+            rep = st.session_state["auto_scan_report"].get(selected_league)
+            if rep and rep.get("rows"):
+                st.dataframe(pd.DataFrame(rep["rows"]), width="stretch", hide_index=True)
 
 
 # ============================================================
@@ -474,9 +711,12 @@ with tab_calc:
             ):
                 rec_flat = staking["flat_stake"] if staking["is_play"] else round(float(flat_unit), 2)
                 rec_conf = staking["conf_stake"] if staking["is_play"] else 0.0
+                rec_date_str = bet_date.strftime("%Y-%m-%d")
                 rec = {
-                    "match_date": bet_date.strftime("%Y-%m-%d"),
-                    "kickoff_hkt": bet_date.strftime("%Y-%m-%d"),
+                    "bet_source": "manual_hkjc",
+                    "match_key": make_match_key(selected_league, rec_date_str, home_team, away_team),
+                    "match_date": rec_date_str,
+                    "kickoff_hkt": rec_date_str,
                     "league": selected_league,
                     "home_team": home_team,
                     "away_team": away_team,
@@ -510,6 +750,268 @@ with tab_calc:
 # TAB 3: BET LEDGER, AUTO-SETTLEMENT & CORNER DRIVER ANALYTICS
 # ============================================================
 
+def _summarize_book(label: str, df_sub: pd.DataFrame) -> dict:
+    settled = df_sub[df_sub["status"].isin(["Win", "Loss", "Push"])] if not df_sub.empty else pd.DataFrame()
+    pending_cnt = int((df_sub["status"] == "Pending").sum()) if not df_sub.empty else 0
+    if settled.empty:
+        return {
+            "Book": label,
+            "Settled": 0,
+            "Pending": pending_cnt,
+            "Win %": "—",
+            "Flat P/L": "$0.00",
+            "Flat ROI": "—",
+            "Conf P/L": "$0.00",
+            "Conf ROI": "—",
+        }
+    wins = int((settled["status"] == "Win").sum())
+    losses = int((settled["status"] == "Loss").sum())
+    win_rate = (wins / max(wins + losses, 1)) * 100.0
+    f_stk = float(pd.to_numeric(settled["flat_stake"], errors="coerce").fillna(0).sum())
+    f_pnl = float(pd.to_numeric(settled["flat_pnl"], errors="coerce").fillna(0).sum())
+    c_stk = float(pd.to_numeric(settled["conf_stake"], errors="coerce").fillna(0).sum())
+    c_pnl = float(pd.to_numeric(settled["conf_pnl"], errors="coerce").fillna(0).sum())
+    return {
+        "Book": label,
+        "Settled": len(settled),
+        "Pending": pending_cnt,
+        "Win %": f"{win_rate:.1f}%",
+        "Flat P/L": f"${f_pnl:+,.2f}",
+        "Flat ROI": f"{(f_pnl / f_stk * 100.0):+.2f}%" if f_stk > 0 else "—",
+        "Conf P/L": f"${c_pnl:+,.2f}",
+        "Conf ROI": f"{(c_pnl / c_stk * 100.0):+.2f}%" if c_stk > 0 else "—",
+    }
+
+
+def _render_ledger_section(df_sub: pd.DataFrame, key_prefix: str, empty_msg: str, show_source: bool = False):
+    if df_sub.empty:
+        st.info(empty_msg)
+        return
+
+    settled = df_sub[df_sub["status"].isin(["Win", "Loss", "Push"])].copy()
+    pending_cnt = int((df_sub["status"] == "Pending").sum())
+
+    st.markdown("#### Even (Flat) Betting vs. Confidence-Weighted Betting")
+    if settled.empty:
+        st.info(f"You have {pending_cnt} pending bet(s) in this book. Once settled, Flat vs. Confidence ROI and charts will appear here.")
+    else:
+        wins = int((settled["status"] == "Win").sum())
+        losses = int((settled["status"] == "Loss").sum())
+        pushes = int((settled["status"] == "Push").sum())
+        decided = wins + losses
+        win_rate = (wins / decided * 100.0) if decided > 0 else 0.0
+
+        flat_staked = float(pd.to_numeric(settled["flat_stake"], errors="coerce").fillna(0).sum())
+        flat_profit = float(pd.to_numeric(settled["flat_pnl"], errors="coerce").fillna(0).sum())
+        flat_roi = (flat_profit / flat_staked * 100.0) if flat_staked > 0 else 0.0
+
+        conf_staked = float(pd.to_numeric(settled["conf_stake"], errors="coerce").fillna(0).sum())
+        conf_profit = float(pd.to_numeric(settled["conf_pnl"], errors="coerce").fillna(0).sum())
+        conf_roi = (conf_profit / conf_staked * 100.0) if conf_staked > 0 else 0.0
+
+        k1, k2, k3, k4, k5 = st.columns(5)
+        k1.metric("Settled / Pending", f"{len(settled)} / {pending_cnt}", f"{wins}W-{losses}L-{pushes}P")
+        k2.metric("Win Rate", f"{win_rate:.1f}%")
+        k3.metric("Even (Flat) P/L", f"${flat_profit:+,.2f}", f"ROI: {flat_roi:+.2f}%")
+        k4.metric("Confidence P/L", f"${conf_profit:+,.2f}", f"ROI: {conf_roi:+.2f}%")
+        k5.metric("Confidence vs. Even", f"{conf_roi - flat_roi:+.2f}% ROI", f"${conf_profit - flat_profit:+,.2f}")
+
+        chrono = settled.sort_values(["match_date", "id"]).reset_index(drop=True)
+        chrono["Bet #"] = np.arange(1, len(chrono) + 1)
+        chrono["Even (Flat) Cum P/L"] = pd.to_numeric(chrono["flat_pnl"], errors="coerce").fillna(0).cumsum()
+        chrono["Confidence Cum P/L"] = pd.to_numeric(chrono["conf_pnl"], errors="coerce").fillna(0).cumsum()
+        st.line_chart(chrono.set_index("Bet #")[["Even (Flat) Cum P/L", "Confidence Cum P/L"]], width="stretch")
+
+        c_left, c_right = st.columns(2)
+        with c_left:
+            st.markdown("**Performance by Confidence Tier**")
+            tier_rows = []
+            for tier, grp in settled.groupby("confidence_tier", dropna=False):
+                w = int((grp["status"] == "Win").sum())
+                l = int((grp["status"] == "Loss").sum())
+                f_p = float(pd.to_numeric(grp["flat_pnl"], errors="coerce").fillna(0).sum())
+                c_p = float(pd.to_numeric(grp["conf_pnl"], errors="coerce").fillna(0).sum())
+                c_s = float(pd.to_numeric(grp["conf_stake"], errors="coerce").fillna(0).sum())
+                tier_rows.append({
+                    "Tier": tier if pd.notna(tier) else "Unlabeled",
+                    "Bets": len(grp),
+                    "Win %": f"{(w / max(w + l, 1)) * 100:.1f}%",
+                    "Flat P/L": round(f_p, 2),
+                    "Conf P/L": round(c_p, 2),
+                    "Conf ROI %": round((c_p / c_s) * 100, 1) if c_s > 0 else 0.0,
+                })
+            st.dataframe(pd.DataFrame(tier_rows), width="stretch", hide_index=True)
+
+        with c_right:
+            st.markdown("**Post-Match Corner Drivers Breakdown**")
+            driver_rows = []
+            st_stats = settled.copy()
+            st_stats["tot_shots"] = (
+                pd.to_numeric(st_stats["home_shots"], errors="coerce")
+                + pd.to_numeric(st_stats["away_shots"], errors="coerce")
+            )
+            st_stats["has_red"] = (
+                pd.to_numeric(st_stats["home_red"], errors="coerce").fillna(0)
+                + pd.to_numeric(st_stats["away_red"], errors="coerce").fillna(0)
+            ) > 0
+
+            def _add_driver(label, mask):
+                sub = st_stats[mask]
+                if sub.empty:
+                    return
+                w = int((sub["status"] == "Win").sum())
+                l = int((sub["status"] == "Loss").sum())
+                avg_c = float(pd.to_numeric(sub["actual_total_corners"], errors="coerce").mean())
+                driver_rows.append({
+                    "Game State / Driver": label,
+                    "Matches": len(sub),
+                    "Avg Corners": round(avg_c, 2) if pd.notna(avg_c) else "—",
+                    "Bet Win %": f"{(w / max(w + l, 1)) * 100:.1f}%",
+                })
+
+            if st_stats["ht_no_goal"].notna().any():
+                _add_driver("HT 0-0 (Goalless 1st Half)", st_stats["ht_no_goal"] == True)
+                _add_driver("HT Goal Scored", st_stats["ht_no_goal"] == False)
+            if st_stats["any_team_no_goal"].notna().any():
+                _add_driver("At Least One Team No Goal", st_stats["any_team_no_goal"] == True)
+                _add_driver("Both Teams Scored (BTTS)", st_stats["any_team_no_goal"] == False)
+            if st_stats["tot_shots"].notna().any():
+                _add_driver("High Shot Volume (26+ Shots)", st_stats["tot_shots"] >= 26)
+                _add_driver("Low Shot Volume (Under 26 Shots)", st_stats["tot_shots"] < 26)
+            if st_stats["home_red"].notna().any():
+                _add_driver("Red Card in Match", st_stats["has_red"])
+
+            if driver_rows:
+                st.dataframe(pd.DataFrame(driver_rows), width="stretch", hide_index=True)
+            else:
+                st.caption("Match stats will populate automatically when bets settle.")
+
+    st.markdown("---")
+    st.markdown("#### Full Bet Ledger & Tactical Stats Editor")
+    st.caption(
+        "Enter **Actual Corners** to settle immediately, or record **Wing Attack L/R %** (e.g. `L42/R38`), "
+        "**Dangerous Attacks**, and **Notes**, then click **Save Table Edits**."
+    )
+
+    display_cols = ["id"] + (["bet_source"] if show_source else []) + [
+        "match_date", "league", "home_team", "away_team",
+        "bet_side", "line", "odds", "model_exp_corners", "model_ev_pct",
+        "confidence_tier", "flat_stake", "conf_stake", "status",
+        "actual_total_corners", "flat_pnl", "conf_pnl",
+        "ht_score", "ft_score", "home_shots", "away_shots",
+        "home_wing_lr", "away_wing_lr",
+        "home_dangerous_attacks", "away_dangerous_attacks", "notes",
+    ]
+    disabled_cols = ["id"] + (["bet_source"] if show_source else []) + [
+        "match_date", "league", "home_team", "away_team",
+        "bet_side", "line", "odds", "model_exp_corners", "model_ev_pct",
+        "confidence_tier", "flat_stake", "conf_stake", "flat_pnl", "conf_pnl",
+    ]
+    edit_df = df_sub[display_cols].copy().reset_index(drop=True)
+
+    edited = st.data_editor(
+        edit_df,
+        width="stretch",
+        hide_index=True,
+        disabled=disabled_cols,
+        column_config={
+            "bet_source": st.column_config.TextColumn("Book"),
+            "status": st.column_config.SelectboxColumn("Status", options=["Pending", "Win", "Loss", "Push", "Void"]),
+            "actual_total_corners": st.column_config.NumberColumn("Actual Corners", step=1),
+            "home_wing_lr": st.column_config.TextColumn("Home Wing L/R"),
+            "away_wing_lr": st.column_config.TextColumn("Away Wing L/R"),
+            "home_dangerous_attacks": st.column_config.NumberColumn("H Dang. Atk", step=1),
+            "away_dangerous_attacks": st.column_config.NumberColumn("A Dang. Atk", step=1),
+        },
+        key=f"bet_ledger_editor_{key_prefix}",
+    )
+
+    b_save, b_del, b_dl = st.columns([2, 2, 2])
+    with b_save:
+        if st.button("Save Table Edits", type="primary", width="stretch", key=f"save_edits_{key_prefix}"):
+            editable_fields = [
+                "status", "actual_total_corners", "ht_score", "ft_score",
+                "home_shots", "away_shots", "home_wing_lr", "away_wing_lr",
+                "home_dangerous_attacks", "away_dangerous_attacks", "notes",
+            ]
+            updated_rows = 0
+            for idx in range(len(edited)):
+                orig = edit_df.iloc[idx]
+                curr = edited.iloc[idx]
+                changes = {}
+                for col in editable_fields:
+                    v_orig = orig[col]
+                    v_curr = curr[col]
+                    both_na = pd.isna(v_orig) and pd.isna(v_curr)
+                    if not both_na and v_orig != v_curr:
+                        changes[col] = v_curr
+
+                if changes:
+                    f_stk = float(curr["flat_stake"] or 0.0)
+                    c_stk = float(curr["conf_stake"] or 0.0)
+                    if "actual_total_corners" in changes and pd.notna(changes["actual_total_corners"]):
+                        grade = grade_bet_outcome(
+                            str(curr["bet_side"]),
+                            float(curr["line"]),
+                            int(changes["actual_total_corners"]),
+                            float(curr["odds"]),
+                            f_stk,
+                            c_stk,
+                        )
+                        changes.update(grade)
+                    elif "status" in changes:
+                        st_val = changes["status"]
+                        if st_val == "Win":
+                            changes["flat_pnl"] = round(f_stk * (float(curr["odds"]) - 1.0), 2) if f_stk else 0.0
+                            changes["conf_pnl"] = round(c_stk * (float(curr["odds"]) - 1.0), 2) if c_stk else 0.0
+                        elif st_val == "Loss":
+                            changes["flat_pnl"] = round(-f_stk, 2) if f_stk else 0.0
+                            changes["conf_pnl"] = round(-c_stk, 2) if c_stk else 0.0
+                        elif st_val in ("Push", "Void"):
+                            changes["flat_pnl"] = 0.0
+                            changes["conf_pnl"] = 0.0
+                        else:
+                            changes["flat_pnl"] = None
+                            changes["conf_pnl"] = None
+
+                    ok, err_msg = update_bet(int(curr["id"]), changes)
+                    if ok:
+                        updated_rows += 1
+                    else:
+                        st.error(err_msg)
+
+            if updated_rows > 0:
+                st.success(f"Saved edits for {updated_rows} bet(s).")
+                st.rerun()
+            else:
+                st.info("No changes detected.")
+
+    with b_del:
+        del_id = st.selectbox(
+            "Select Bet ID to Delete",
+            [None] + df_sub["id"].tolist(),
+            label_visibility="collapsed",
+            key=f"del_select_{key_prefix}",
+        )
+        if del_id is not None and st.button(f"Delete Bet #{del_id}", width="stretch", key=f"del_btn_{key_prefix}"):
+            ok, msg = delete_bet(int(del_id))
+            if ok:
+                st.success(msg)
+                st.rerun()
+            else:
+                st.error(msg)
+
+    with b_dl:
+        st.download_button(
+            "Export CSV",
+            df_sub.to_csv(index=False).encode("utf-8"),
+            file_name=f"corner_edge_{key_prefix}_{now_hkt().strftime('%Y%m%d')}.csv",
+            mime="text/csv",
+            width="stretch",
+            key=f"dl_btn_{key_prefix}",
+        )
+
+
 with tab_ledger:
     st.subheader("Bet Tracking, Auto-Settlement & Performance Comparison")
     df_bets, load_err = load_bets()
@@ -518,11 +1020,11 @@ with tab_ledger:
 
     a1, a2 = st.columns([2, 3])
     with a1:
-        settle_clicked = st.button("Check & Auto-Settle Finished Bets", type="primary", width="stretch")
+        settle_clicked = st.button("Check & Auto-Settle Finished Bets (All Books)", type="primary", width="stretch")
     with a2:
         st.caption(
-            "Fetches latest official match results from football-data.co.uk, grades Pending bets (Win/Loss/Push), "
-            "calculates Even vs. Confidence P/L, and auto-records HT/FT goals, 0-0 states, shots, and red cards."
+            "Fetches latest official match results from football-data.co.uk, grades Pending bets across **both** "
+            "My HKJC Book and Auto Model Book, and auto-records HT/FT goals, 0-0 states, shots, and red cards."
         )
 
     if settle_clicked:
@@ -567,221 +1069,47 @@ with tab_ledger:
                     )
 
     if df_bets.empty:
-        st.info("No bets recorded yet. Record bets from the Upcoming Slate or Quick Match Calculator to start tracking.")
+        st.info("No bets recorded yet. Record manual HKJC bets or run the Auto Model Book scanner from Tab 1.")
     else:
-        settled = df_bets[df_bets["status"].isin(["Win", "Loss", "Push"])].copy()
-        pending_cnt = int((df_bets["status"] == "Pending").sum())
+        df_manual = df_bets[df_bets["bet_source"] == "manual_hkjc"].copy()
+        df_auto = df_bets[df_bets["bet_source"] == "auto_pinnacle"].copy()
 
-        st.markdown("### Even (Flat) Betting vs. Confidence-Weighted Betting")
-        if settled.empty:
-            st.info(f"You have {pending_cnt} pending bet(s). Once settled, Flat vs. Confidence ROI and charts will appear here.")
-        else:
-            wins = int((settled["status"] == "Win").sum())
-            losses = int((settled["status"] == "Loss").sum())
-            pushes = int((settled["status"] == "Push").sum())
-            decided = wins + losses
-            win_rate = (wins / decided * 100.0) if decided > 0 else 0.0
-
-            flat_staked = float(pd.to_numeric(settled["flat_stake"], errors="coerce").fillna(0).sum())
-            flat_profit = float(pd.to_numeric(settled["flat_pnl"], errors="coerce").fillna(0).sum())
-            flat_roi = (flat_profit / flat_staked * 100.0) if flat_staked > 0 else 0.0
-
-            conf_staked = float(pd.to_numeric(settled["conf_stake"], errors="coerce").fillna(0).sum())
-            conf_profit = float(pd.to_numeric(settled["conf_pnl"], errors="coerce").fillna(0).sum())
-            conf_roi = (conf_profit / conf_staked * 100.0) if conf_staked > 0 else 0.0
-
-            k1, k2, k3, k4, k5 = st.columns(5)
-            k1.metric("Settled / Pending", f"{len(settled)} / {pending_cnt}", f"{wins}W-{losses}L-{pushes}P")
-            k2.metric("Win Rate", f"{win_rate:.1f}%")
-            k3.metric("Even (Flat) P/L", f"${flat_profit:+,.2f}", f"ROI: {flat_roi:+.2f}%")
-            k4.metric("Confidence P/L", f"${conf_profit:+,.2f}", f"ROI: {conf_roi:+.2f}%")
-            k5.metric("Confidence vs. Even", f"{conf_roi - flat_roi:+.2f}% ROI", f"${conf_profit - flat_profit:+,.2f}")
-
-            chrono = settled.sort_values(["match_date", "id"]).reset_index(drop=True)
-            chrono["Bet #"] = np.arange(1, len(chrono) + 1)
-            chrono["Even (Flat) Cum P/L"] = pd.to_numeric(chrono["flat_pnl"], errors="coerce").fillna(0).cumsum()
-            chrono["Confidence Cum P/L"] = pd.to_numeric(chrono["conf_pnl"], errors="coerce").fillna(0).cumsum()
-            st.line_chart(chrono.set_index("Bet #")[["Even (Flat) Cum P/L", "Confidence Cum P/L"]], width="stretch")
-
-            c_left, c_right = st.columns(2)
-            with c_left:
-                st.markdown("**Performance by Confidence Tier**")
-                tier_rows = []
-                for tier, grp in settled.groupby("confidence_tier", dropna=False):
-                    w = int((grp["status"] == "Win").sum())
-                    l = int((grp["status"] == "Loss").sum())
-                    f_p = float(pd.to_numeric(grp["flat_pnl"], errors="coerce").fillna(0).sum())
-                    c_p = float(pd.to_numeric(grp["conf_pnl"], errors="coerce").fillna(0).sum())
-                    c_s = float(pd.to_numeric(grp["conf_stake"], errors="coerce").fillna(0).sum())
-                    tier_rows.append({
-                        "Tier": tier if pd.notna(tier) else "Unlabeled",
-                        "Bets": len(grp),
-                        "Win %": f"{(w / max(w + l, 1)) * 100:.1f}%",
-                        "Flat P/L": round(f_p, 2),
-                        "Conf P/L": round(c_p, 2),
-                        "Conf ROI %": round((c_p / c_s) * 100, 1) if c_s > 0 else 0.0,
-                    })
-                st.dataframe(pd.DataFrame(tier_rows), width="stretch", hide_index=True)
-
-            with c_right:
-                st.markdown("**Post-Match Corner Drivers Breakdown**")
-                driver_rows = []
-                st_stats = settled.copy()
-                st_stats["tot_shots"] = (
-                    pd.to_numeric(st_stats["home_shots"], errors="coerce")
-                    + pd.to_numeric(st_stats["away_shots"], errors="coerce")
-                )
-                st_stats["has_red"] = (
-                    pd.to_numeric(st_stats["home_red"], errors="coerce").fillna(0)
-                    + pd.to_numeric(st_stats["away_red"], errors="coerce").fillna(0)
-                ) > 0
-
-                def _add_driver(label, mask):
-                    sub = st_stats[mask]
-                    if sub.empty:
-                        return
-                    w = int((sub["status"] == "Win").sum())
-                    l = int((sub["status"] == "Loss").sum())
-                    avg_c = float(pd.to_numeric(sub["actual_total_corners"], errors="coerce").mean())
-                    driver_rows.append({
-                        "Game State / Driver": label,
-                        "Matches": len(sub),
-                        "Avg Corners": round(avg_c, 2) if pd.notna(avg_c) else "—",
-                        "Bet Win %": f"{(w / max(w + l, 1)) * 100:.1f}%",
-                    })
-
-                if st_stats["ht_no_goal"].notna().any():
-                    _add_driver("HT 0-0 (Goalless 1st Half)", st_stats["ht_no_goal"] == True)
-                    _add_driver("HT Goal Scored", st_stats["ht_no_goal"] == False)
-                if st_stats["any_team_no_goal"].notna().any():
-                    _add_driver("At Least One Team No Goal", st_stats["any_team_no_goal"] == True)
-                    _add_driver("Both Teams Scored (BTTS)", st_stats["any_team_no_goal"] == False)
-                if st_stats["tot_shots"].notna().any():
-                    _add_driver("High Shot Volume (26+ Shots)", st_stats["tot_shots"] >= 26)
-                    _add_driver("Low Shot Volume (Under 26 Shots)", st_stats["tot_shots"] < 26)
-                if st_stats["home_red"].notna().any():
-                    _add_driver("Red Card in Match", st_stats["has_red"])
-
-                if driver_rows:
-                    st.dataframe(pd.DataFrame(driver_rows), width="stretch", hide_index=True)
-                else:
-                    st.caption("Match stats will populate automatically when bets settle.")
-
-        st.markdown("---")
-        st.markdown("### Full Bet Ledger & Tactical Stats Editor")
-        st.caption(
-            "Enter **Actual Corners** to settle immediately, or record **Wing Attack L/R %** (e.g. `L42/R38`), "
-            "**Dangerous Attacks**, and **Notes**, then click **Save Table Edits**."
-        )
-
-        display_cols = [
-            "id", "match_date", "league", "home_team", "away_team",
-            "bet_side", "line", "odds", "model_exp_corners", "model_ev_pct",
-            "confidence_tier", "flat_stake", "conf_stake", "status",
-            "actual_total_corners", "flat_pnl", "conf_pnl",
-            "ht_score", "ft_score", "home_shots", "away_shots",
-            "home_wing_lr", "away_wing_lr",
-            "home_dangerous_attacks", "away_dangerous_attacks", "notes",
-        ]
-        edit_df = df_bets[display_cols].copy()
-
-        edited = st.data_editor(
-            edit_df,
+        st.markdown("### Book-by-Book Comparison")
+        st.dataframe(
+            pd.DataFrame([
+                _summarize_book("My HKJC Book (Manual)", df_manual),
+                _summarize_book("Auto Model Book (Pinnacle/EU)", df_auto),
+                _summarize_book("Combined (All Books)", df_bets),
+            ]),
             width="stretch",
             hide_index=True,
-            disabled=[
-                "id", "match_date", "league", "home_team", "away_team",
-                "bet_side", "line", "odds", "model_exp_corners", "model_ev_pct",
-                "confidence_tier", "flat_stake", "conf_stake", "flat_pnl", "conf_pnl",
-            ],
-            column_config={
-                "status": st.column_config.SelectboxColumn("Status", options=["Pending", "Win", "Loss", "Push", "Void"]),
-                "actual_total_corners": st.column_config.NumberColumn("Actual Corners", step=1),
-                "home_wing_lr": st.column_config.TextColumn("Home Wing L/R"),
-                "away_wing_lr": st.column_config.TextColumn("Away Wing L/R"),
-                "home_dangerous_attacks": st.column_config.NumberColumn("H Dang. Atk", step=1),
-                "away_dangerous_attacks": st.column_config.NumberColumn("A Dang. Atk", step=1),
-            },
-            key="bet_ledger_editor",
         )
 
-        b_save, b_del, b_dl = st.columns([2, 2, 2])
-        with b_save:
-            if st.button("Save Table Edits", type="primary", width="stretch"):
-                editable_fields = [
-                    "status", "actual_total_corners", "ht_score", "ft_score",
-                    "home_shots", "away_shots", "home_wing_lr", "away_wing_lr",
-                    "home_dangerous_attacks", "away_dangerous_attacks", "notes",
-                ]
-                updated_rows = 0
-                for idx in range(len(edited)):
-                    orig = edit_df.iloc[idx]
-                    curr = edited.iloc[idx]
-                    changes = {}
-                    for col in editable_fields:
-                        v_orig = orig[col]
-                        v_curr = curr[col]
-                        both_na = pd.isna(v_orig) and pd.isna(v_curr)
-                        if not both_na and v_orig != v_curr:
-                            changes[col] = v_curr
-
-                    if changes:
-                        f_stk = float(curr["flat_stake"] or 0.0)
-                        c_stk = float(curr["conf_stake"] or 0.0)
-                        if "actual_total_corners" in changes and pd.notna(changes["actual_total_corners"]):
-                            grade = grade_bet_outcome(
-                                str(curr["bet_side"]),
-                                float(curr["line"]),
-                                int(changes["actual_total_corners"]),
-                                float(curr["odds"]),
-                                f_stk,
-                                c_stk,
-                            )
-                            changes.update(grade)
-                        elif "status" in changes:
-                            st_val = changes["status"]
-                            if st_val == "Win":
-                                changes["flat_pnl"] = round(f_stk * (float(curr["odds"]) - 1.0), 2) if f_stk else 0.0
-                                changes["conf_pnl"] = round(c_stk * (float(curr["odds"]) - 1.0), 2) if c_stk else 0.0
-                            elif st_val == "Loss":
-                                changes["flat_pnl"] = round(-f_stk, 2) if f_stk else 0.0
-                                changes["conf_pnl"] = round(-c_stk, 2) if c_stk else 0.0
-                            elif st_val in ("Push", "Void"):
-                                changes["flat_pnl"] = 0.0
-                                changes["conf_pnl"] = 0.0
-                            else:
-                                changes["flat_pnl"] = None
-                                changes["conf_pnl"] = None
-
-                        ok, err_msg = update_bet(int(curr["id"]), changes)
-                        if ok:
-                            updated_rows += 1
-                        else:
-                            st.error(err_msg)
-
-                if updated_rows > 0:
-                    st.success(f"Saved edits for {updated_rows} bet(s).")
-                    st.rerun()
-                else:
-                    st.info("No changes detected.")
-
-        with b_del:
-            del_id = st.selectbox("Select Bet ID to Delete", [None] + df_bets["id"].tolist(), label_visibility="collapsed")
-            if del_id is not None and st.button(f"Delete Bet #{del_id}", width="stretch"):
-                ok, msg = delete_bet(int(del_id))
-                if ok:
-                    st.success(msg)
-                    st.rerun()
-                else:
-                    st.error(msg)
-
-        with b_dl:
-            st.download_button(
-                "Export Full Ledger CSV",
-                df_bets.to_csv(index=False).encode("utf-8"),
-                file_name=f"corner_edge_ledger_{now_hkt().strftime('%Y%m%d')}.csv",
-                mime="text/csv",
-                width="stretch",
+        sub_manual, sub_auto, sub_all = st.tabs([
+            f"My HKJC Book ({len(df_manual)})",
+            f"Auto Model Book ({len(df_auto)})",
+            f"Combined ({len(df_bets)})",
+        ])
+        with sub_manual:
+            _render_ledger_section(
+                df_manual,
+                key_prefix="manual_hkjc",
+                empty_msg="No manual HKJC bets recorded yet. Log bets from Tab 1 or Tab 2.",
+                show_source=False,
+            )
+        with sub_auto:
+            _render_ledger_section(
+                df_auto,
+                key_prefix="auto_pinnacle",
+                empty_msg="No automated Pinnacle/EU bets yet. Open 'Auto Model Book Scanner' in Tab 1 to scan eligible fixtures.",
+                show_source=False,
+            )
+        with sub_all:
+            _render_ledger_section(
+                df_bets,
+                key_prefix="combined",
+                empty_msg="No bets recorded yet.",
+                show_source=True,
             )
 
 
