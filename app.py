@@ -1102,8 +1102,13 @@ with tab_ledger:
     if df_bets.empty:
         st.info("No bets recorded yet. Record manual HKJC bets or run the Auto Model Book scanner from Tab 1.")
     else:
-        df_manual = df_bets[df_bets["bet_source"] == "manual_hkjc"].copy()
-        df_auto = df_bets[df_bets["bet_source"] == "auto_pinnacle"].copy()
+        bet_src = (
+            df_bets["bet_source"].fillna("manual_hkjc")
+            if "bet_source" in df_bets.columns
+            else pd.Series("manual_hkjc", index=df_bets.index)
+        )
+        df_manual = df_bets[bet_src == "manual_hkjc"].copy()
+        df_auto = df_bets[bet_src == "auto_pinnacle"].copy()
 
         st.markdown("### Book-by-Book Comparison")
         st.dataframe(
@@ -1167,6 +1172,29 @@ with tab_diag:
         "Note: individual **team** features use only **last-10 overall / last-8 venue** matches, not the 3-year league mean."
     )
 
+    st.markdown("**Train (50%) vs. Holdout (20%) Performance Comparison**")
+    st.dataframe(bundle["split_summary"], width="stretch", hide_index=True)
+
+    c_lg, c_cal = st.columns([1.35, 1.0])
+    with c_lg:
+        st.markdown("**Holdout (20%) Performance & Bias by League**")
+        st.dataframe(bundle["league_holdout_summary"], width="stretch", hide_index=True)
+    with c_cal:
+        st.markdown("**Holdout Over 9.5 Calibration**")
+        st.dataframe(bundle["calibration_95"], width="stretch", hide_index=True)
+
+    with st.expander("Multi-Line Accuracy (Over 8.5, 9.5, 10.5, 11.5) — Train vs. Holdout"):
+        st.dataframe(bundle["multiline_summary"], width="stretch", hide_index=True)
+
+    st.download_button(
+        "Download Full Train + Holdout Predictions (CSV)",
+        bundle["eval_predictions"].to_csv(index=False).encode("utf-8"),
+        file_name=f"polyu_train_holdout_eval_{now_hkt().strftime('%Y%m%d')}.csv",
+        mime="text/csv",
+        key="dl_train_holdout_eval",
+    )
+
+    st.markdown("---")
     st.markdown("**League Corner Summary (Avg/VMR: Full 2023–2026 | Enc. Kappa: Pre-Train 30%)**")
     st.dataframe(bundle["league_summary"], width="stretch", hide_index=True)
 
