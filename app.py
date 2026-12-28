@@ -5,7 +5,7 @@ import streamlit as st
 from db import (
     bet_exists,
     check_cloud_connection,
-    delete_bet,
+    delete_bets_batch,
     get_logged_auto_match_keys,
     insert_bets,
     load_bets,
@@ -889,9 +889,29 @@ def _render_ledger_section(df_sub: pd.DataFrame, key_prefix: str, empty_msg: str
     st.markdown("---")
     st.markdown("#### Full Bet Ledger & Tactical Stats Editor")
     st.caption(
-        "Enter **Actual Corners** to settle immediately, or record **Wing Attack L/R %** (e.g. `L42/R38`), "
+        "Filter by date, tick **Del?** to remove mis-inputs in bulk, or edit **Actual Corners**, **Wing Attack L/R %**, "
         "**Dangerous Attacks**, and **Notes**, then click **Save Table Edits**."
     )
+
+    date_counts = df_sub["match_date"].astype(str).value_counts().sort_index(ascending=False)
+    date_options = ["All Dates"] + list(date_counts.index)
+    f_col1, f_col2 = st.columns([2, 1])
+    with f_col1:
+        date_choice = st.selectbox(
+            "Group / Filter by Match Date",
+            date_options,
+            format_func=lambda d: f"All Dates ({len(df_sub)} bets)" if d == "All Dates" else f"{d} ({date_counts[d]} bet(s))",
+            key=f"date_filter_{key_prefix}",
+        )
+    with f_col2:
+        select_all_del = st.checkbox(
+            "Check all shown for delete",
+            value=False,
+            key=f"sel_all_del_{key_prefix}_{date_choice}",
+        )
+
+    view_df = df_sub if date_choice == "All Dates" else df_sub[df_sub["match_date"].astype(str) == date_choice]
+    view_df = view_df.sort_values(["match_date", "id"], ascending=[False, False]).reset_index(drop=True)
 
     display_cols = ["id"] + (["bet_source"] if show_source else []) + [
         "match_date", "league", "home_team", "away_team",
@@ -907,7 +927,8 @@ def _render_ledger_section(df_sub: pd.DataFrame, key_prefix: str, empty_msg: str
         "bet_side", "line", "odds", "model_exp_corners", "model_ev_pct",
         "confidence_tier", "flat_stake", "conf_stake", "flat_pnl", "conf_pnl",
     ]
-    edit_df = df_sub[display_cols].copy().reset_index(drop=True)
+    edit_df = view_df[display_cols].copy().reset_index(drop=True)
+    edit_df.insert(0, "Del?", bool(select_all_del))
 
     edited = st.data_editor(
         edit_df,
@@ -915,6 +936,7 @@ def _render_ledger_section(df_sub: pd.DataFrame, key_prefix: str, empty_msg: str
         hide_index=True,
         disabled=disabled_cols,
         column_config={
+            "Del?": st.column_config.CheckboxColumn("Del?", default=False),
             "bet_source": st.column_config.TextColumn("Book"),
             "status": st.column_config.SelectboxColumn("Status", options=["Pending", "Win", "Loss", "Push", "Void"]),
             "actual_total_corners": st.column_config.NumberColumn("Actual Corners", step=1),
@@ -923,10 +945,12 @@ def _render_ledger_section(df_sub: pd.DataFrame, key_prefix: str, empty_msg: str
             "home_dangerous_attacks": st.column_config.NumberColumn("H Dang. Atk", step=1),
             "away_dangerous_attacks": st.column_config.NumberColumn("A Dang. Atk", step=1),
         },
-        key=f"bet_ledger_editor_{key_prefix}",
+        key=f"bet_ledger_editor_{key_prefix}_{date_choice}_{int(select_all_del)}",
     )
 
-    b_save, b_del, b_dl = st.columns([2, 2, 2])
+    checked_ids = edited.loc[edited["Del?"].fillna(False).astype(bool), "id"].tolist()
+
+    b_save, b_del, b_dl = st.columns([1.8, 2.6, 1.6])
     with b_save:
         if st.button("Save Table Edits", type="primary", width="stretch", key=f"save_edits_{key_prefix}"):
             editable_fields = [
@@ -987,24 +1011,31 @@ def _render_ledger_section(df_sub: pd.DataFrame, key_prefix: str, empty_msg: str
                 st.info("No changes detected.")
 
     with b_del:
-        del_id = st.selectbox(
-            "Select Bet ID to Delete",
-            [None] + df_sub["id"].tolist(),
-            label_visibility="collapsed",
-            key=f"del_select_{key_prefix}",
-        )
-        if del_id is not None and st.button(f"Delete Bet #{del_id}", width="stretch", key=f"del_btn_{key_prefix}"):
-            ok, msg = delete_bet(int(del_id))
-            if ok:
-                st.success(msg)
-                st.rerun()
-            else:
-                st.error(msg)
+        if checked_ids:
+            confirm_del = st.checkbox(
+                f"Confirm deleting {len(checked_ids)} checked bet(s)",
+                value=False,
+                key=f"confirm_del_{key_prefix}_{date_choice}",
+            )
+            if st.button(
+                f"Delete Checked ({len(checked_ids)})",
+                width="stretch",
+                disabled=not confirm_del,
+                key=f"del_btn_{key_prefix}",
+            ):
+                ok, msg = delete_bets_batch(checked_ids)
+                if ok:
+                    st.success(msg)
+                    st.rerun()
+                else:
+                    st.error(msg)
+        else:
+            st.caption("Tick **Del?** checkboxes in the table to remove mis-inputs.")
 
     with b_dl:
         st.download_button(
             "Export CSV",
-            df_sub.to_csv(index=False).encode("utf-8"),
+            view_df.to_csv(index=False).encode("utf-8"),
             file_name=f"corner_edge_{key_prefix}_{now_hkt().strftime('%Y%m%d')}.csv",
             mime="text/csv",
             width="stretch",
@@ -1124,10 +1155,25 @@ with tab_diag:
     d1.metric("Holdout MAE (Model)", f"{mt['mae_model']:.3f}", f"vs {mt['mae_baseline']:.3f} league mean")
     d2.metric("Over 9.5 Brier Score", f"{mt['brier_95']:.4f}")
     d3.metric("Over 9.5 Log Loss", f"{mt['logloss_95']:.4f}")
-    d4.metric("Holdout Window", f"{mt['test_n']:,} matches", f"{mt['date_min']} to {mt['date_max']}")
+    d4.metric(
+        "Holdout Window",
+        f"{mt['test_n']:,} matches",
+        f"{mt['test_date_min']} to {mt['test_date_max']}",
+    )
+    st.caption(
+        f"**Chronological Splits:** Pre-Train 30% ({mt['pre_n']:,} matches, {mt['pre_date_min']} → {mt['pre_date_max']}) "
+        f"for league baseline & κ | Train 50% ({mt['train_n']:,} matches, {mt['train_date_min']} → {mt['train_date_max']}) "
+        f"for β / α weights | Holdout 20% ({mt['test_n']:,} unseen future matches, {mt['test_date_min']} → {mt['test_date_max']}). "
+        "Note: individual **team** features use only **last-10 overall / last-8 venue** matches, not the 3-year league mean."
+    )
 
-    st.markdown("**League Corner Dispersion (Fitted on Pre-Training Window)**")
+    st.markdown("**League Corner Summary (Avg/VMR: Full 2023–2026 | Enc. Kappa: Pre-Train 30%)**")
     st.dataframe(bundle["league_summary"], width="stretch", hide_index=True)
+
+    st.markdown("**Average Corners by Season (Year-by-Year)**")
+    st.dataframe(bundle["season_pivot"], width="stretch", hide_index=True)
+    with st.expander("Detailed Season-by-Season Matches, Avg Corners & VMR"):
+        st.dataframe(bundle["season_summary"], width="stretch", hide_index=True)
 
     cb, ca = st.columns(2)
     with cb:

@@ -859,6 +859,30 @@ def train_polyu_bundle(_raw_df: pd.DataFrame, n_rows: int, max_date_str: str) ->
 
     league_summary = pd.DataFrame(lg_rows).sort_values("Avg Corners", ascending=False).reset_index(drop=True)
 
+    # Season-by-season breakdown (Aug–Jul European football calendar)
+    season_work = feat_df.copy()
+    start_yr = np.where(season_work["Date"].dt.month >= 8, season_work["Date"].dt.year, season_work["Date"].dt.year - 1)
+    season_work["Season"] = [f"{y % 100:02d}/{(y + 1) % 100:02d}" for y in start_yr]
+
+    s_rows = []
+    for (lg, ssn), grp in season_work.groupby(["league", "Season"]):
+        yc = grp["total_corners"].to_numpy(dtype=float)
+        mu_s = float(yc.mean())
+        vmr_s = float(yc.var(ddof=1) / mu_s) if (len(yc) > 1 and mu_s > 0) else np.nan
+        s_rows.append({
+            "League": lg,
+            "Season": ssn,
+            "Matches": len(yc),
+            "Avg Corners": round(mu_s, 2),
+            "Var/Mean (VMR)": round(vmr_s, 3) if pd.notna(vmr_s) else np.nan,
+        })
+    season_summary = pd.DataFrame(s_rows).sort_values(["League", "Season"]).reset_index(drop=True)
+    season_pivot = (
+        season_summary.pivot(index="League", columns="Season", values="Avg Corners")
+        .reindex(league_summary["League"])
+        .reset_index()
+    )
+
     return {
         "model": model,
         "encoder": encoder,
@@ -866,8 +890,12 @@ def train_polyu_bundle(_raw_df: pd.DataFrame, n_rows: int, max_date_str: str) ->
         "league_defaults": league_defaults,
         "league_info": league_info,
         "league_summary": league_summary,
+        "season_summary": season_summary,
+        "season_pivot": season_pivot,
         "metrics": {
             "total_matches": n,
+            "pre_n": len(pretrain_df),
+            "train_n": len(train_df),
             "test_n": len(test_df),
             "mae_model": mae_model,
             "mae_baseline": mae_base,
@@ -875,6 +903,12 @@ def train_polyu_bundle(_raw_df: pd.DataFrame, n_rows: int, max_date_str: str) ->
             "logloss_95": logloss_95,
             "date_min": feat_df["Date"].min().strftime("%Y-%m-%d"),
             "date_max": feat_df["Date"].max().strftime("%Y-%m-%d"),
+            "pre_date_min": pretrain_df["Date"].min().strftime("%Y-%m-%d"),
+            "pre_date_max": pretrain_df["Date"].max().strftime("%Y-%m-%d"),
+            "train_date_min": train_df["Date"].min().strftime("%Y-%m-%d"),
+            "train_date_max": train_df["Date"].max().strftime("%Y-%m-%d"),
+            "test_date_min": test_df["Date"].min().strftime("%Y-%m-%d"),
+            "test_date_max": test_df["Date"].max().strftime("%Y-%m-%d"),
         },
         "updated_at": now_hkt().strftime("%Y-%m-%d %H:%M HKT"),
     }

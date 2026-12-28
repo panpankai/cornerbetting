@@ -373,23 +373,34 @@ def update_bet(bet_id: int, updates: dict) -> tuple[bool, str]:
 
 def delete_bet(bet_id: int) -> tuple[bool, str]:
     """Delete a single bet row by ID."""
+    return delete_bets_batch([int(bet_id)])
+
+
+def delete_bets_batch(bet_ids: list[int]) -> tuple[bool, str]:
+    """Delete one or more bet rows by ID in a single request."""
+    clean_ids = sorted({int(x) for x in bet_ids if x is not None})
+    if not clean_ids:
+        return False, "No bets selected to delete."
+
     url, key = _get_supabase_creds()
     if url and key:
         try:
+            in_list = ",".join(str(i) for i in clean_ids)
             resp = requests.delete(
                 f"{url}/rest/v1/{TABLE_NAME}",
                 headers=_headers(key),
-                params={"id": f"eq.{int(bet_id)}"},
+                params={"id": f"in.({in_list})"},
                 timeout=15,
             )
             if resp.status_code in (200, 204):
-                return True, "Deleted from Supabase."
+                return True, f"Deleted {len(clean_ids)} bet(s) from Supabase."
             return False, f"Supabase delete failed ({resp.status_code}): {resp.text[:220]}"
         except Exception as e:
             return False, f"Supabase delete error: {e}"
 
     _ensure_local_store()
+    id_set = set(clean_ids)
     st.session_state["local_bets"] = [
-        r for r in st.session_state["local_bets"] if int(r["id"]) != int(bet_id)
+        r for r in st.session_state["local_bets"] if int(r["id"]) not in id_set
     ]
-    return True, "Deleted locally."
+    return True, f"Deleted {len(clean_ids)} bet(s) locally."
