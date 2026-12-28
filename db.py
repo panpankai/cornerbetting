@@ -53,27 +53,52 @@ BET_COLUMNS = [
 
 def _get_supabase_creds():
     try:
-        url = st.secrets.get("SUPABASE_URL", "").strip().rstrip("/")
-        key = st.secrets.get("SUPABASE_KEY", "").strip()
-        if url and key:
+        url = str(st.secrets.get("SUPABASE_URL", "")).strip().rstrip("/")
+        key = str(st.secrets.get("SUPABASE_KEY", "")).strip()
+        if url and key and "your_project_ref" not in url.lower():
             return url, key
     except Exception:
         pass
     return None, None
 
 
-def is_cloud_connected() -> bool:
-    url, key = _get_supabase_creds()
-    return bool(url and key)
-
-
 def _headers(key: str, prefer: str = "return=representation") -> dict:
-    return {
+    """
+    Send API key in 'apikey' header.
+    Only attach 'Authorization: Bearer' for legacy JWT keys (eyJ...);
+    new sb_publishable_ / sb_secret_ keys are not JWTs.
+    """
+    hdrs = {
         "apikey": key,
-        "Authorization": f"Bearer {key}",
         "Content-Type": "application/json",
         "Prefer": prefer,
     }
+    if key.startswith("eyJ"):
+        hdrs["Authorization"] = f"Bearer {key}"
+    return hdrs
+
+
+@st.cache_data(ttl=20, show_spinner=False)
+def _ping_supabase(url: str, key: str) -> tuple[bool, str]:
+    try:
+        resp = requests.get(
+            f"{url}/rest/v1/{TABLE_NAME}",
+            headers=_headers(key),
+            params={"select": "id", "limit": "1"},
+            timeout=10,
+        )
+        if resp.status_code == 200:
+            return True, "Supabase Connected"
+        return False, f"HTTP {resp.status_code}: {resp.text[:140]}"
+    except Exception as e:
+        return False, f"Connection failed: {type(e).__name__}"
+
+
+def check_cloud_connection() -> tuple[bool, str]:
+    url, key = _get_supabase_creds()
+    if not url or not key:
+        return False, "Missing or placeholder SUPABASE_URL / SUPABASE_KEY in Secrets"
+    return _ping_supabase(url, key)
 
 
 def _clean_value(v):
@@ -112,8 +137,8 @@ def _ensure_local_store():
         st.session_state["local_next_id"] = 1
 
 
-def load_bets() -> pd.DataFrame:
-    """Load all bets from Supabase, or fallback to local session state."""
+def load_bets() -> tuple[pd.DataFrame, str | None]:
+    """Load all bets from Supabase, or fallback to local session state. Returns (df, error_msg)."""
     url, key = _get_supabase_creds()
     if url and key:
         try:
@@ -129,17 +154,19 @@ def load_bets() -> pd.DataFrame:
                 for col in BET_COLUMNS:
                     if col not in df.columns:
                         df[col] = None
-                return df[BET_COLUMNS]
-            st.warning(f"Supabase read error ({resp.status_code}): {resp.text[:160]}")
+                return df[BET_COLUMNS], None
+            err = f"Supabase read error ({resp.status_code}): {resp.text[:220]}"
         except Exception as e:
-            st.warning(f"Supabase connection issue (using local view): {e}")
+            err = f"Supabase connection issue (showing local session): {e}"
+    else:
+        err = None
 
     _ensure_local_store()
     df = pd.DataFrame(st.session_state["local_bets"])
     for col in BET_COLUMNS:
         if col not in df.columns:
             df[col] = None
-    return df[BET_COLUMNS]
+    return df[BET_COLUMNS], err
 
 
 def bet_exists(existing_df: pd.DataFrame, record: dict) -> bool:
@@ -174,7 +201,7 @@ def insert_bets(records: list[dict]) -> tuple[int, str]:
             )
             if resp.status_code in (200, 201):
                 return len(cleaned_rows), f"Saved {len(cleaned_rows)} bet(s) to Supabase Cloud DB."
-            return 0, f"Supabase insert failed ({resp.status_code}): {resp.text[:160]}"
+            return 0, f"Supabase insert failed ({resp.status_code}): {resp.text[:220]}"
         except Exception as e:
             return 0, f"Supabase insert error: {e}"
 
@@ -184,7 +211,7 @@ def insert_bets(records: list[dict]) -> tuple[int, str]:
         st.session_state["local_next_id"] += 1
         r["created_at"] = pd.Timestamp.utcnow().isoformat()
         st.session_state["local_bets"].insert(0, r)
-    return len(cleaned_rows), f"Saved {len(cleaned_rows)} bet(s) to local session (add Supabase secrets for permanent cloud storage)."
+    return len(cleaned_rows), f"Saved {len(cleaned_rows)} bet(s) to local session."
 
 
 def update_bet(bet_id: int, updates: dict) -> tuple[bool, str]:
@@ -205,7 +232,7 @@ def update_bet(bet_id: int, updates: dict) -> tuple[bool, str]:
             )
             if resp.status_code in (200, 204):
                 return True, "Updated in Supabase."
-            return False, f"Supabase update failed ({resp.status_code}): {resp.text[:160]}"
+            return False, f"Supabase update failed ({resp.status_code}): {resp.text[:220]}"
         except Exception as e:
             return False, f"Supabase update error: {e}"
 
@@ -230,7 +257,7 @@ def delete_bet(bet_id: int) -> tuple[bool, str]:
             )
             if resp.status_code in (200, 204):
                 return True, "Deleted from Supabase."
-            return False, f"Supabase delete failed ({resp.status_code}): {resp.text[:160]}"
+            return False, f"Supabase delete failed ({resp.status_code}): {resp.text[:220]}"
         except Exception as e:
             return False, f"Supabase delete error: {e}"
 
