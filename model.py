@@ -788,6 +788,79 @@ def get_team_venue_stats(team_stats, league_defaults, league, team, side="H"):
     return fb["away_for"], fb["away_ag"], False, canonical
 
 
+def _evaluate_split(
+    model: PolyUNegBinCornerModel,
+    enc_df: pd.DataFrame,
+    split_name: str,
+    lines=(8.5, 9.5, 10.5, 11.5),
+):
+    """Score a Train or Holdout split across MAE, Bias, RMSE, and multi-line Brier/LogLoss."""
+    lam, kap, _ = model.predict_params(enc_df)
+    y = enc_df["total_corners"].to_numpy(dtype=float)
+    base_mu = np.exp(enc_df["enc_league_mean"].to_numpy(dtype=float))
+
+    err = lam - y  # positive = model over-predicts corners
+    mae = float(np.mean(np.abs(err)))
+    base_mae = float(np.mean(np.abs(base_mu - y)))
+    rmse = float(np.sqrt(np.mean(err ** 2)))
+    bias = float(np.mean(err))
+
+    pred_df = pd.DataFrame({
+        "split": split_name,
+        "date": enc_df["Date"].dt.strftime("%Y-%m-%d").to_numpy(),
+        "league": enc_df["league"].to_numpy(),
+        "home": enc_df["HomeTeam"].to_numpy(),
+        "away": enc_df["AwayTeam"].to_numpy(),
+        "actual_corners": y.astype(int),
+        "pred_lambda": np.round(lam, 3),
+        "pred_kappa": np.round(kap, 2),
+        "base_league_mu": np.round(base_mu, 3),
+        "error": np.round(err, 3),
+    })
+
+    line_rows = []
+    brier_95 = np.nan
+    logloss_95 = np.nan
+    for ln in lines:
+        y_over = (y > ln).astype(float)
+        p_over = np.clip(np.array([model.prob_ou(l, k, ln)[0] for l, k in zip(lam, kap)]), 1e-6, 1.0 - 1e-6)
+        brier = float(np.mean((y_over - p_over) ** 2))
+        ll = float(-np.mean(y_over * np.log(p_over) + (1.0 - y_over) * np.log(1.0 - p_over)))
+        col_key = f"p_over_{str(ln).replace('.', '_')}"
+        pred_df[col_key] = np.round(p_over, 4)
+        if abs(ln - 9.5) < 1e-6:
+            brier_95, logloss_95 = brier, ll
+        line_rows.append({
+            "Split": split_name,
+            "Line": ln,
+            "Actual Over %": round(float(y_over.mean()) * 100.0, 1),
+            "Avg Pred Over %": round(float(p_over.mean()) * 100.0, 1),
+            "Brier Score": round(brier, 4),
+            "Log Loss": round(ll, 4),
+        })
+
+    summary = {
+        "Split": split_name,
+        "Matches": len(y),
+        "Date Range": f"{enc_df['Date'].min().strftime('%Y-%m-%d')} → {enc_df['Date'].max().strftime('%Y-%m-%d')}",
+        "Actual Avg": round(float(y.mean()), 2),
+        "Pred Avg": round(float(lam.mean()), 2),
+        "Mean Bias": round(bias, 3),
+        "Model MAE": round(mae, 3),
+        "League-Mean MAE": round(base_mae, 3),
+        "RMSE": round(rmse, 3),
+        "O9.5 Brier": round(brier_95, 4),
+        "O9.5 Log Loss": round(logloss_95, 4),
+    }
+    raw_metrics = {
+        "mae_model": mae,
+        "mae_baseline": base_mae,
+        "brier_95": brier_95,
+        "logloss_95": logloss_95,
+    }
+    return summary, line_rows, pred_df, raw_metrics
+
+
 @st.cache_resource(show_spinner=False)
 def train_polyu_bundle(_raw_df: pd.DataFrame, n_rows: int, max_date_str: str) -> dict:
     """Train leak-free PolyU Negative Binomial + Shape model across Big Five leagues."""
@@ -821,17 +894,59 @@ def train_polyu_bundle(_raw_df: pd.DataFrame, n_rows: int, max_date_str: str) ->
 
     model = PolyUNegBinCornerModel(l2_reg=1e-2).fit(train_enc)
 
-    lam_te, kap_te, _ = model.predict_params(test_enc)
-    y_te = test_enc["total_corners"].to_numpy(dtype=float)
-    base_mu_te = np.exp(test_enc["enc_league_mean"].to_numpy(dtype=float))
+    # Evaluate both Train (50%) and Holdout (20%) splits
+    train_sum, train_lines, train_preds, _ = _evaluate_split(model, train_enc, "Train (50%)")
+    test_sum, test_lines, test_preds, test_raw = _evaluate_split(model, test_enc, "Holdout (20%)")
 
-    mae_model = float(np.mean(np.abs(y_te - lam_te)))
-    mae_base = float(np.mean(np.abs(y_te - base_mu_te)))
+    mae_model = test_raw["mae_model"]
+    mae_base = test_raw["mae_baseline"]
+    brier_95 = test_raw["brier_95"]
+    logloss_95 = test_raw["logloss_95"]
 
-    y_over95 = (y_te > 9.5).astype(float)
-    p_over95 = np.clip(np.array([model.prob_ou(l, k, 9.5)[0] for l, k in zip(lam_te, kap_te)]), 1e-6, 1 - 1e-6)
-    brier_95 = float(np.mean((y_over95 - p_over95) ** 2))
-    logloss_95 = float(-np.mean(y_over95 * np.log(p_over95) + (1.0 - y_over95) * np.log(1.0 - p_over95)))
+    split_summary = pd.DataFrame([train_sum, test_sum])
+    multiline_summary = pd.DataFrame(train_lines + test_lines)
+    eval_predictions = pd.concat([train_preds, test_preds], ignore_index=True)
+
+    # League-by-league Holdout breakdown (bias, MAE, O9.5 Log Loss)
+    lg_ho_rows = []
+    for lg, grp in test_preds.groupby("league"):
+        y_g = grp["actual_corners"].to_numpy(dtype=float)
+        lam_g = grp["pred_lambda"].to_numpy(dtype=float)
+        base_g = grp["base_league_mu"].to_numpy(dtype=float)
+        p95_g = np.clip(grp["p_over_9_5"].to_numpy(dtype=float), 1e-6, 1.0 - 1e-6)
+        y95_g = (y_g > 9.5).astype(float)
+        lg_ho_rows.append({
+            "League": lg,
+            "Matches": len(grp),
+            "Actual Avg": round(float(y_g.mean()), 2),
+            "Pred Avg": round(float(lam_g.mean()), 2),
+            "Mean Bias": round(float(np.mean(lam_g - y_g)), 3),
+            "Model MAE": round(float(np.mean(np.abs(lam_g - y_g))), 3),
+            "Base MAE": round(float(np.mean(np.abs(base_g - y_g))), 3),
+            "O9.5 Log Loss": round(float(-np.mean(y95_g * np.log(p95_g) + (1.0 - y95_g) * np.log(1.0 - p95_g))), 4),
+        })
+    league_holdout_summary = pd.DataFrame(lg_ho_rows).sort_values("O9.5 Log Loss").reset_index(drop=True)
+
+    # Holdout Over 9.5 calibration buckets
+    cal_df = test_preds.copy()
+    cal_df["hit_95"] = (cal_df["actual_corners"] > 9.5).astype(float)
+    bins = [0.0, 0.35, 0.45, 0.55, 0.65, 1.0]
+    labels = ["< 35%", "35% – 45%", "45% – 55%", "55% – 65%", "65%+"]
+    cal_df["Prob Bin"] = pd.cut(cal_df["p_over_9_5"], bins=bins, labels=labels, include_lowest=True)
+    cal_rows = []
+    for b_lbl, grp in cal_df.groupby("Prob Bin", observed=False):
+        if grp.empty:
+            continue
+        avg_p = float(grp["p_over_9_5"].mean()) * 100.0
+        hit_r = float(grp["hit_95"].mean()) * 100.0
+        cal_rows.append({
+            "Pred O9.5 Bin": str(b_lbl),
+            "Matches": len(grp),
+            "Avg Pred %": round(avg_p, 1),
+            "Actual Hit %": round(hit_r, 1),
+            "Gap (Actual - Pred)": round(hit_r - avg_p, 1),
+        })
+    calibration_95 = pd.DataFrame(cal_rows)
 
     lg_rows = []
     league_info = {}
@@ -892,6 +1007,11 @@ def train_polyu_bundle(_raw_df: pd.DataFrame, n_rows: int, max_date_str: str) ->
         "league_summary": league_summary,
         "season_summary": season_summary,
         "season_pivot": season_pivot,
+        "split_summary": split_summary,
+        "multiline_summary": multiline_summary,
+        "league_holdout_summary": league_holdout_summary,
+        "calibration_95": calibration_95,
+        "eval_predictions": eval_predictions,
         "metrics": {
             "total_matches": n,
             "pre_n": len(pretrain_df),
