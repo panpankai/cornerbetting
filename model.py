@@ -1,394 +1,474 @@
-import io
 import difflib
-import requests
+import io
+import re
+import unicodedata
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
 import numpy as np
 import pandas as pd
-import statsmodels.api as sm
-from scipy.stats import nbinom
+import requests
 import streamlit as st
+from scipy.optimize import brentq, minimize, minimize_scalar
+from scipy.special import gammaln
+from scipy.stats import nbinom
+
+
+try:
+    HKT_TZ = ZoneInfo("Asia/Hong_Kong")
+except Exception:
+    HKT_TZ = timezone(timedelta(hours=8))
+
+
+def now_hkt():
+    return datetime.now(HKT_TZ)
+
 
 LEAGUE_CONFIG = {
     "EPL": {"fd_code": "E0", "odds_key": "soccer_epl"},
     "La Liga": {"fd_code": "SP1", "odds_key": "soccer_spain_la_liga"},
-    "Bundesliga": {"fd_code": "D1", "odds_key": "soccer_germany_bundesliga"},
     "Serie A": {"fd_code": "I1", "odds_key": "soccer_italy_serie_a"},
+    "Bundesliga": {"fd_code": "D1", "odds_key": "soccer_germany_bundesliga"},
     "Ligue 1": {"fd_code": "F1", "odds_key": "soccer_france_ligue_one"},
 }
 
-TEAM_ALIASES = {
-    "Manchester United": "Man United",
-    "Manchester City": "Man City",
-    "Newcastle United": "Newcastle",
-    "Tottenham Hotspur": "Tottenham",
-    "Wolverhampton Wanderers": "Wolves",
-    "West Ham United": "West Ham",
-    "Brighton and Hove Albion": "Brighton",
-    "Brighton & Hove Albion": "Brighton",
-    "Nottingham Forest": "Nott'm Forest",
-    "AFC Bournemouth": "Bournemouth",
-    "Leicester City": "Leicester",
-    "Ipswich Town": "Ipswich",
-    "Leeds United": "Leeds",
-    "Hull City": "Hull",
-    "Coventry City": "Coventry",
-    "Sunderland": "Sunderland",
-    "Southampton": "Southampton",
-    "Burnley": "Burnley",
-    "Sheffield United": "Sheffield United",
-    "Atletico Madrid": "Ath Madrid",
-    "Athletic Bilbao": "Ath Bilbao",
-    "Real Betis": "Betis",
-    "Real Sociedad": "Sociedad",
-    "Deportivo Alaves": "Alaves",
-    "Celta Vigo": "Celta",
-    "Rayo Vallecano": "Vallecano",
-    "RCD Espanyol": "Espanol",
-    "RCD Mallorca": "Mallorca",
-    "Real Valladolid": "Valladolid",
-    "Bayern Munich": "Bayern Munich",
-    "Borussia Dortmund": "Dortmund",
-    "Bayer Leverkusen": "Leverkusen",
-    "RB Leipzig": "RB Leipzig",
-    "Eintracht Frankfurt": "Ein Frankfurt",
-    "Borussia Monchengladbach": "M'gladbach",
-    "VfB Stuttgart": "Stuttgart",
-    "VfL Wolfsburg": "Wolfsburg",
-    "SC Freiburg": "Freiburg",
-    "1. FSV Mainz 05": "Mainz",
-    "FC Augsburg": "Augsburg",
-    "TSG Hoffenheim": "Hoffenheim",
-    "SV Werder Bremen": "Werder Bremen",
-    "FC St. Pauli": "St Pauli",
-    "1. FC Heidenheim": "Heidenheim",
-    "1. FC Union Berlin": "Union Berlin",
-    "VfL Bochum": "Bochum",
-    "Inter Milan": "Inter",
-    "AC Milan": "Milan",
-    "AS Roma": "Roma",
-    "Hellas Verona": "Verona",
-    "Paris Saint Germain": "Paris SG",
-    "Olympique de Marseille": "Marseille",
-    "Olympique Lyonnais": "Lyon",
-    "AS Monaco": "Monaco",
-    "Stade Rennais": "Rennes",
-    "Stade Brestois 29": "Brest",
-    "Stade de Reims": "Reims",
-    "RC Lens": "Lens",
-    "LOSC Lille": "Lille",
-    "OGC Nice": "Nice",
-    "RC Strasbourg": "Strasbourg",
-    "AJ Auxerre": "Auxerre",
-    "AS Saint-Etienne": "St Etienne",
-    "Le Havre AC": "Le Havre",
-    "Angers SCO": "Angers",
+DEFAULT_SEASONS = ("2324", "2425", "2526", "2627")
+
+_K_GRID = np.arange(16, dtype=float)
+_LOG_FACT = gammaln(_K_GRID + 1.0)
+
+
+# ============================================================
+# 0. Team Name Normalization (Odds API -> football-data.co.uk)
+# ============================================================
+
+TEAM_NAME_ALIASES = {
+    # EPL
+    "manchester united": "Man United",
+    "man utd": "Man United",
+    "manchester city": "Man City",
+    "nottingham forest": "Nott'm Forest",
+    "nottm forest": "Nott'm Forest",
+    "newcastle united": "Newcastle",
+    "tottenham hotspur": "Tottenham",
+    "wolverhampton wanderers": "Wolves",
+    "west ham united": "West Ham",
+    "brighton and hove albion": "Brighton",
+    "brighton hove albion": "Brighton",
+    "leicester city": "Leicester",
+    "leeds united": "Leeds",
+    "ipswich town": "Ipswich",
+    "hull city": "Hull",
+    "coventry city": "Coventry",
+    "luton town": "Luton",
+    "sheffield united": "Sheffield United",
+    "afc bournemouth": "Bournemouth",
+    "crystal palace": "Crystal Palace",
+    "aston villa": "Aston Villa",
+    # La Liga
+    "atletico madrid": "Ath Madrid",
+    "atletico de madrid": "Ath Madrid",
+    "athletic bilbao": "Ath Bilbao",
+    "athletic club": "Ath Bilbao",
+    "real betis": "Betis",
+    "real sociedad": "Sociedad",
+    "celta vigo": "Celta",
+    "rc celta": "Celta",
+    "deportivo alaves": "Alaves",
+    "alaves": "Alaves",
+    "espanyol": "Espanol",
+    "rcd espanyol": "Espanol",
+    "rcd mallorca": "Mallorca",
+    "rayo vallecano": "Vallecano",
+    "ca osasuna": "Osasuna",
+    "ud las palmas": "Las Palmas",
+    "cd leganes": "Leganes",
+    "real valladolid": "Valladolid",
+    "girona fc": "Girona",
+    "getafe cf": "Getafe",
+    "sevilla fc": "Sevilla",
+    "valencia cf": "Valencia",
+    "villarreal cf": "Villarreal",
+    # Serie A
+    "ac milan": "Milan",
+    "inter milan": "Inter",
+    "internazionale": "Inter",
+    "as roma": "Roma",
+    "ss lazio": "Lazio",
+    "hellas verona": "Verona",
+    "ssc napoli": "Napoli",
+    "atalanta bc": "Atalanta",
+    "acf fiorentina": "Fiorentina",
+    "bologna fc": "Bologna",
+    "torino fc": "Torino",
+    "udinese calcio": "Udinese",
+    "genoa cfc": "Genoa",
+    "cagliari calcio": "Cagliari",
+    "us lecce": "Lecce",
+    "parma calcio 1913": "Parma",
+    "como 1907": "Como",
+    "venezia fc": "Venezia",
+    "ac monza": "Monza",
+    "empoli fc": "Empoli",
+    # Bundesliga
+    "bayern munich": "Bayern Munich",
+    "fc bayern munchen": "Bayern Munich",
+    "borussia dortmund": "Dortmund",
+    "bayer leverkusen": "Leverkusen",
+    "eintracht frankfurt": "Ein Frankfurt",
+    "borussia monchengladbach": "M'gladbach",
+    "vfb stuttgart": "Stuttgart",
+    "vfl wolfsburg": "Wolfsburg",
+    "1 fsv mainz 05": "Mainz",
+    "fsv mainz 05": "Mainz",
+    "sc freiburg": "Freiburg",
+    "fc augsburg": "Augsburg",
+    "tsg hoffenheim": "Hoffenheim",
+    "tsg 1899 hoffenheim": "Hoffenheim",
+    "sv werder bremen": "Werder Bremen",
+    "1 fc union berlin": "Union Berlin",
+    "union berlin": "Union Berlin",
+    "1 fc heidenheim": "Heidenheim",
+    "1 fc heidenheim 1846": "Heidenheim",
+    "fc st pauli": "St Pauli",
+    "st pauli": "St Pauli",
+    "vfl bochum": "Bochum",
+    "holstein kiel": "Holstein Kiel",
+    "1 fc koln": "FC Koln",
+    "fc cologne": "FC Koln",
+    "hamburger sv": "Hamburg",
+    # Ligue 1
+    "paris saint germain": "Paris SG",
+    "psg": "Paris SG",
+    "olympique marseille": "Marseille",
+    "olympique de marseille": "Marseille",
+    "olympique lyonnais": "Lyon",
+    "olympique lyon": "Lyon",
+    "as monaco": "Monaco",
+    "losc lille": "Lille",
+    "ogc nice": "Nice",
+    "rc lens": "Lens",
+    "rc strasbourg": "Strasbourg",
+    "rc strasbourg alsace": "Strasbourg",
+    "stade rennais": "Rennes",
+    "stade brestois 29": "Brest",
+    "stade brestois": "Brest",
+    "stade de reims": "Reims",
+    "as saint etienne": "St Etienne",
+    "saint etienne": "St Etienne",
+    "aj auxerre": "Auxerre",
+    "le havre ac": "Le Havre",
+    "toulouse fc": "Toulouse",
+    "fc nantes": "Nantes",
+    "montpellier hsc": "Montpellier",
+    "angers sco": "Angers",
 }
 
 
-def _clean_team_str(name: str) -> str:
-    s = str(name).strip()
-    for suffix in (" A.F.C.", " F.C.", " AFC", " FC", " CF", " SC", " SV"):
-        if s.endswith(suffix):
-            s = s[: -len(suffix)].strip()
-    return s
+def _clean_name_key(name: str) -> str:
+    text = unicodedata.normalize("NFKD", str(name)).encode("ascii", "ignore").decode("ascii")
+    text = re.sub(r"[^a-zA-Z0-9]+", " ", text).strip().lower()
+    return text
 
 
-def match_team_name(api_name: str, valid_teams: list[str]) -> str | None:
-    if not api_name or not valid_teams:
-        return None
-    if api_name in valid_teams:
-        return api_name
-    cleaned = _clean_team_str(api_name)
-    if cleaned in valid_teams:
-        return cleaned
-    if api_name in TEAM_ALIASES and TEAM_ALIASES[api_name] in valid_teams:
-        return TEAM_ALIASES[api_name]
-    if cleaned in TEAM_ALIASES and TEAM_ALIASES[cleaned] in valid_teams:
-        return TEAM_ALIASES[cleaned]
-    lower_map = {t.lower(): t for t in valid_teams}
-    for cand in (api_name.lower(), cleaned.lower()):
-        if cand in lower_map:
-            return lower_map[cand]
-    matches = difflib.get_close_matches(cleaned, valid_teams, n=1, cutoff=0.55)
-    return matches[0] if matches else None
+def normalize_team_name(raw_name: str, known_teams=None) -> tuple[str, bool]:
+    """Map bookmaker/API team names onto football-data.co.uk canonical names."""
+    known = list(known_teams or [])
+    if raw_name in known:
+        return raw_name, True
+
+    key = _clean_name_key(raw_name)
+    known_by_key = {_clean_name_key(t): t for t in known}
+
+    if key in known_by_key:
+        return known_by_key[key], True
+
+    alias = TEAM_NAME_ALIASES.get(key)
+    if alias:
+        if not known or alias in known:
+            return alias, (alias in known)
+        alias_key = _clean_name_key(alias)
+        if alias_key in known_by_key:
+            return known_by_key[alias_key], True
+
+    if known:
+        matches = difflib.get_close_matches(key, list(known_by_key.keys()), n=1, cutoff=0.68)
+        if matches:
+            return known_by_key[matches[0]], True
+
+    return alias or str(raw_name).strip(), False
 
 
-def _parse_fd_csv(csv_text: str, season: str) -> pd.DataFrame:
-    df = pd.read_csv(io.StringIO(csv_text), on_bad_lines="skip")
-    needed = ["Date", "HomeTeam", "AwayTeam", "HC", "AC"]
-    if not all(c in df.columns for c in needed):
-        return pd.DataFrame()
+# ============================================================
+# 1. Shin & Multiplicative Margin Removal + TG / SUP Extraction
+# ============================================================
 
-    df["Date"] = pd.to_datetime(df["Date"], dayfirst=True, format="mixed", errors="coerce")
-    df["Season"] = season
+def devig_multiplicative(odds):
+    inv = np.asarray([1.0 / float(o) for o in odds], dtype=float)
+    return inv / inv.sum()
 
-    num_cols = [
-        "HC", "AC", "FTHG", "FTAG", "HTHG", "HTAG",
-        "HS", "AS", "HST", "AST", "HF", "AF", "HR", "AR",
-        "B365H", "B365D", "B365A", "AvgH", "AvgD", "AvgA",
-        "B365>2.5", "B365<2.5", "Avg>2.5", "Avg<2.5",
-    ]
-    for col in num_cols:
-        if col in df.columns:
-            df[col] = pd.to_numeric(df[col], errors="coerce")
+
+def devig_shin(odds):
+    inv = np.asarray([1.0 / float(o) for o in odds], dtype=float)
+    pi = inv.sum()
+    if pi <= 1.0 or np.any(inv >= 1.0):
+        return inv / pi
+
+    def shin_probs(z):
+        return (np.sqrt(z**2 + 4.0 * (1.0 - z) * (inv**2) / pi) - z) / (2.0 * (1.0 - z))
+
+    try:
+        z_star = brentq(lambda z: shin_probs(z).sum() - 1.0, 1e-9, 0.9999)
+        return shin_probs(z_star)
+    except ValueError:
+        return inv / pi
+
+
+def _poisson_under_and_push(lam_total, single_line):
+    pmf = np.exp(_K_GRID * np.log(lam_total) - lam_total - _LOG_FACT)
+    if abs(single_line - round(single_line)) < 1e-6:
+        c = int(round(single_line))
+        p_under = float(pmf[:c].sum()) if c > 0 else 0.0
+        p_push = float(pmf[c]) if 0 <= c < len(pmf) else 0.0
+        return p_under, p_push
+    c_floor = int(np.floor(single_line))
+    p_under = float(pmf[: c_floor + 1].sum()) if c_floor >= 0 else 0.0
+    return p_under, 0.0
+
+
+def extract_tg_sup(had_odds, ou_odds, goal_line=2.5) -> tuple[float, float]:
+    """Reverse-engineer implied Total Goals (TG) and Home Supremacy (SUP)."""
+    p_H, p_D, p_A = devig_shin(had_odds)
+    p_O, p_L = devig_multiplicative(ou_odds)
+
+    c1 = np.floor(goal_line * 2.0) / 2.0
+    c2 = np.ceil(goal_line * 2.0) / 2.0
+
+    # Warm start near true solution for fast convergence
+    lt0 = float(np.clip(goal_line + 0.15 + 2.0 * (p_O - 0.5), 0.7, 5.5))
+    sup0 = float(np.clip(2.4 * (p_H - p_A), -lt0 + 0.3, lt0 - 0.3))
+    x0 = [max(0.15, 0.5 * (lt0 + sup0)), max(0.15, 0.5 * (lt0 - sup0))]
+
+    def loss(params):
+        l1, l2 = params
+        pmf1 = np.exp(_K_GRID * np.log(l1) - l1 - _LOG_FACT)
+        pmf2 = np.exp(_K_GRID * np.log(l2) - l2 - _LOG_FACT)
+        mat = np.outer(pmf1, pmf2)
+        p_H_hat = np.tril(mat, k=-1).sum()
+        p_D_hat = np.trace(mat)
+
+        lt = l1 + l2
+        u1, push1 = _poisson_under_and_push(lt, c1)
+        if abs(c1 - c2) < 1e-6:
+            p_u_eff, p_push = u1, push1
         else:
-            df[col] = np.nan
+            u2, push2 = _poisson_under_and_push(lt, c2)
+            p_u_eff = 0.5 * (u1 + u2)
+            p_push = 0.5 * (push1 + push2)
 
-    df = df.dropna(subset=["Date", "HomeTeam", "AwayTeam", "HC", "AC"]).copy()
-    return df
+        p_L_hat = p_u_eff / max(1.0 - p_push, 1e-6)
+        return (p_H - p_H_hat) ** 2 + (p_D - p_D_hat) ** 2 + (p_L - p_L_hat) ** 2
 
-
-@st.cache_data(ttl=21600, show_spinner=False)
-def fetch_league_data(league_name: str, seasons=("2627", "2526", "2425", "2324")) -> pd.DataFrame:
-    """Fetch recent seasons from football-data.co.uk including goals, shots, and cards."""
-    fd_code = LEAGUE_CONFIG[league_name]["fd_code"]
-    dfs = []
-    for season in seasons:
-        url = f"https://www.football-data.co.uk/mmz4281/{season}/{fd_code}.csv"
-        try:
-            resp = requests.get(url, timeout=15)
-            if resp.status_code != 200 or "HomeTeam" not in resp.text[:400]:
-                continue
-            df = _parse_fd_csv(resp.text, season)
-            if df.empty:
-                continue
-
-            h_col = "AvgH" if df["AvgH"].notna().sum() > 20 else "B365H"
-            d_col = "AvgD" if df["AvgD"].notna().sum() > 20 else "B365D"
-            a_col = "AvgA" if df["AvgA"].notna().sum() > 20 else "B365A"
-            o25_col = "Avg>2.5" if df["Avg>2.5"].notna().sum() > 20 else "B365>2.5"
-            u25_col = "Avg<2.5" if df["Avg<2.5"].notna().sum() > 20 else "B365<2.5"
-
-            df["OddsH"] = df[h_col]
-            df["OddsD"] = df[d_col]
-            df["OddsA"] = df[a_col]
-            df["OddsO25"] = df[o25_col]
-            df["OddsU25"] = df[u25_col]
-
-            keep = [
-                "Date", "Season", "HomeTeam", "AwayTeam",
-                "HC", "AC", "FTHG", "FTAG", "HTHG", "HTAG",
-                "HS", "AS", "HST", "AST", "HR", "AR",
-                "OddsH", "OddsD", "OddsA", "OddsO25", "OddsU25",
-            ]
-            dfs.append(df[keep])
-        except Exception:
-            continue
-
-    if not dfs:
-        return pd.DataFrame()
-
-    full = pd.concat(dfs, ignore_index=True)
-    full = full.dropna(subset=["OddsH", "OddsD", "OddsA", "OddsO25", "OddsU25"])
-    full = full.sort_values("Date").reset_index(drop=True)
-
-    # Market-implied fair probabilities
-    inv_h, inv_d, inv_a = 1.0 / full["OddsH"], 1.0 / full["OddsD"], 1.0 / full["OddsA"]
-    overround_1x2 = inv_h + inv_d + inv_a
-    full["p_home"] = inv_h / overround_1x2
-    full["p_away"] = inv_a / overround_1x2
-
-    inv_o, inv_u = 1.0 / full["OddsO25"], 1.0 / full["OddsU25"]
-    full["p_over25"] = inv_o / (inv_o + inv_u)
-
-    full["SUP"] = 2.6 * (full["p_home"] - full["p_away"])
-    full["TG"] = 2.65 + 2.1 * (full["p_over25"] - 0.50)
-    full["TotalCorners"] = full["HC"] + full["AC"]
-    return full
+    res = minimize(
+        loss,
+        x0=x0,
+        method="L-BFGS-B",
+        bounds=[(0.05, 8.0), (0.05, 8.0)],
+        options={"maxiter": 50, "ftol": 1e-6},
+    )
+    l1_hat, l2_hat = res.x if np.all(np.isfinite(res.x)) else (x0[0], x0[1])
+    return float(l1_hat + l2_hat), float(l1_hat - l2_hat)
 
 
-def fetch_latest_results_fresh(league_name: str, seasons=("2627", "2526")) -> pd.DataFrame:
-    """Uncached fresh fetch specifically for the Check & Auto-Settle button."""
-    fd_code = LEAGUE_CONFIG[league_name]["fd_code"]
-    dfs = []
-    for season in seasons:
-        url = f"https://www.football-data.co.uk/mmz4281/{season}/{fd_code}.csv"
-        try:
-            resp = requests.get(url, timeout=15)
-            if resp.status_code != 200 or "HomeTeam" not in resp.text[:400]:
-                continue
-            df = _parse_fd_csv(resp.text, season)
-            if not df.empty:
-                dfs.append(df)
-        except Exception:
-            continue
-    if not dfs:
-        return pd.DataFrame()
-    return pd.concat(dfs, ignore_index=True).sort_values("Date").reset_index(drop=True)
+# ============================================================
+# 2. League Target Encoding (Pre-Training Window Only)
+# ============================================================
+
+def mle_nb_kappa(y, kappa_cap=150.0) -> float:
+    y = np.asarray(y, dtype=float)
+    mu = y.mean()
+    if len(y) < 5 or mu <= 0 or y.var(ddof=1) <= mu:
+        return kappa_cap
+
+    def neg_ll(log_k):
+        k = np.exp(log_k)
+        ll = (
+            gammaln(y + k) - gammaln(k) - gammaln(y + 1.0)
+            + k * (np.log(k) - np.log(mu + k))
+            + y * (np.log(mu) - np.log(mu + k))
+        )
+        return -ll.sum()
+
+    res = minimize_scalar(neg_ll, bounds=(np.log(0.5), np.log(kappa_cap)), method="bounded")
+    return float(np.exp(res.x))
 
 
-def _compute_team_profiles(df: pd.DataFrame, window: int = 10) -> dict:
-    """Compute recent rolling corner & corner-driver profiles (shots, HT 0-0, no-goal)."""
-    teams = sorted(set(df["HomeTeam"]).union(set(df["AwayTeam"])))
-    profiles = {}
-    for team in teams:
-        tm = df[(df["HomeTeam"] == team) | (df["AwayTeam"] == team)].tail(window)
-        if tm.empty:
-            continue
-        is_home = tm["HomeTeam"] == team
-        c_for = np.where(is_home, tm["HC"], tm["AC"])
-        c_ag = np.where(is_home, tm["AC"], tm["HC"])
-        s_for = np.where(is_home, tm["HS"], tm["AS"])
-        sot_for = np.where(is_home, tm["HST"], tm["AST"])
-        off_blocked = s_for - sot_for
-        ht_0_0 = (tm["HTHG"] == 0) & (tm["HTAG"] == 0)
-        team_no_goal = np.where(is_home, tm["FTHG"] == 0, tm["FTAG"] == 0)
+class LeagueTargetEncoder:
+    def __init__(self, m_mean=50.0, m_shape=100.0):
+        self.m_mean = m_mean
+        self.m_shape = m_shape
 
-        profiles[team] = {
-            "games": len(tm),
-            "avg_corners_for": float(np.nanmean(c_for)),
-            "avg_corners_ag": float(np.nanmean(c_ag)),
-            "avg_shots_for": float(np.nanmean(s_for)) if not np.all(np.isnan(s_for)) else np.nan,
-            "avg_sot_for": float(np.nanmean(sot_for)) if not np.all(np.isnan(sot_for)) else np.nan,
-            "avg_blocked_off_shots": float(np.nanmean(off_blocked)) if not np.all(np.isnan(off_blocked)) else np.nan,
-            "ht_0_0_rate": float(np.nanmean(ht_0_0)) if tm["HTHG"].notna().any() else np.nan,
-            "no_goal_rate": float(np.nanmean(team_no_goal)) if tm["FTHG"].notna().any() else np.nan,
-        }
-    return profiles
+    def fit(self, pretrain_df, league_col="league", target_col="total_corners"):
+        y_all = pretrain_df[target_col].to_numpy(dtype=float)
+        self.global_log_mean_ = float(np.log(max(y_all.mean(), 1e-3)))
+        self.global_log_kappa_ = float(np.log(mle_nb_kappa(y_all)))
+        self.mean_map_ = {}
+        self.shape_map_ = {}
+
+        for lg, grp in pretrain_df.groupby(league_col):
+            y_k = grp[target_col].to_numpy(dtype=float)
+            n_k = len(y_k)
+            lm = np.log(max(y_k.mean(), 1e-3))
+            lk = np.log(mle_nb_kappa(y_k))
+            self.mean_map_[lg] = (n_k * lm + self.m_mean * self.global_log_mean_) / (n_k + self.m_mean)
+            self.shape_map_[lg] = (n_k * lk + self.m_shape * self.global_log_kappa_) / (n_k + self.m_shape)
+        return self
+
+    def transform(self, df, league_col="league"):
+        out = df.copy()
+        out["enc_league_mean"] = out[league_col].map(self.mean_map_).fillna(self.global_log_mean_)
+        out["enc_league_shape"] = out[league_col].map(self.shape_map_).fillna(self.global_log_kappa_)
+        return out
 
 
-def fit_league_model(df: pd.DataFrame, half_life_days: float = 240.0) -> dict:
-    """Fit time-decayed team-level Home & Away Negative Binomial corner GLMs."""
-    df = df.copy()
-    max_date = df["Date"].max()
-    days_ago = (max_date - df["Date"]).dt.days.clip(lower=0)
-    weights = np.exp(-np.log(2) * days_ago / half_life_days)
+# ============================================================
+# 3. PolyU L2-Regularized Negative Binomial + Shape Regression
+# ============================================================
 
-    teams = sorted(set(df["HomeTeam"]).union(set(df["AwayTeam"])))
-    base_team = teams[0]
-    non_base = teams[1:]
+class PolyUNegBinCornerModel:
+    def __init__(self, l2_reg=1e-2):
+        self.l2_reg = l2_reg
+        self.mean_features = [
+            "log_TG",
+            "log_abs_SUP",
+            "enc_league_mean",
+            "log_home_for",
+            "log_home_ag",
+            "log_away_for",
+            "log_away_ag",
+        ]
+        self.shape_features = ["enc_league_shape"]
 
-    def build_design_matrix(frame: pd.DataFrame) -> pd.DataFrame:
-        X = pd.DataFrame(index=frame.index)
-        X["const"] = 1.0
-        X["SUP"] = frame["SUP"].values
-        X["SUP2"] = (frame["SUP"].values) ** 2
-        X["TG"] = frame["TG"].values
-        for t in non_base:
-            X[f"H_{t}"] = (frame["HomeTeam"] == t).astype(float)
-            X[f"A_{t}"] = (frame["AwayTeam"] == t).astype(float)
-        return X
+    def _build_matrices(self, df):
+        work = df.copy()
+        work["log_TG"] = np.log(np.clip(work["TG"], 0.1, None))
+        work["log_abs_SUP"] = np.log(np.abs(work["SUP"]) + 0.01)
+        work["log_home_for"] = np.log(np.clip(work["home_for"], 0.0, None) + 0.01)
+        work["log_home_ag"] = np.log(np.clip(work["home_ag"], 0.0, None) + 0.01)
+        work["log_away_for"] = np.log(np.clip(work["away_for"], 0.0, None) + 0.01)
+        work["log_away_ag"] = np.log(np.clip(work["away_ag"], 0.0, None) + 0.01)
+        X_m = np.column_stack([np.ones(len(work)), work[self.mean_features].to_numpy(dtype=float)])
+        X_s = np.column_stack([np.ones(len(work)), work[self.shape_features].to_numpy(dtype=float)])
+        return X_m, X_s
 
-    X = build_design_matrix(df)
-    y_home = df["HC"].values
-    y_away = df["AC"].values
+    def fit(self, train_df, target_col="total_corners"):
+        X_m, X_s = self._build_matrices(train_df)
+        y = train_df[target_col].to_numpy(dtype=float)
+        p_m, p_s = X_m.shape[1], X_s.shape[1]
 
-    def estimate_alpha(y, mu):
-        excess_var = np.mean((y - mu) ** 2 - mu)
-        denom = np.mean(mu ** 2)
-        return float(np.clip(excess_var / max(denom, 1e-6), 0.01, 0.50))
+        init_beta = np.zeros(p_m)
+        init_beta[0] = np.log(max(y.mean(), 1.0))
+        init_alpha = np.zeros(p_s)
+        init_alpha[0] = np.log(50.0)
+        theta0 = np.concatenate([init_beta, init_alpha])
 
-    pois_h = sm.GLM(y_home, X, family=sm.families.Poisson(), freq_weights=weights).fit(maxiter=100)
-    pois_a = sm.GLM(y_away, X, family=sm.families.Poisson(), freq_weights=weights).fit(maxiter=100)
-    alpha_h = estimate_alpha(y_home, pois_h.mu)
-    alpha_a = estimate_alpha(y_away, pois_a.mu)
+        def neg_log_posterior(theta):
+            beta, alpha = theta[:p_m], theta[p_m:]
+            lam = np.exp(np.clip(X_m @ beta, -4.0, 4.5))
+            kap = np.exp(np.clip(X_s @ alpha, -3.0, 7.0))
+            ll = (
+                gammaln(y + kap) - gammaln(kap) - gammaln(y + 1.0)
+                + kap * (np.log(kap) - np.log(lam + kap))
+                + y * (np.log(lam) - np.log(lam + kap))
+            )
+            penalty = 0.5 * self.l2_reg * (np.sum(beta[1:] ** 2) + np.sum(alpha[1:] ** 2))
+            return -ll.sum() + penalty
 
-    nb_h = sm.GLM(
-        y_home, X, family=sm.families.NegativeBinomial(alpha=alpha_h), freq_weights=weights
-    ).fit(maxiter=100)
-    nb_a = sm.GLM(
-        y_away, X, family=sm.families.NegativeBinomial(alpha=alpha_a), freq_weights=weights
-    ).fit(maxiter=100)
+        res = minimize(neg_log_posterior, theta0, method="L-BFGS-B", options={"maxiter": 250})
+        if not np.all(np.isfinite(res.x)):
+            raise RuntimeError(f"Optimization failed: {res.message}")
 
-    mu_tot = nb_h.mu + nb_a.mu
-    y_tot = df["TotalCorners"].values
-    alpha_tot = estimate_alpha(y_tot, mu_tot)
-    kappa_tot = 1.0 / alpha_tot
+        self.beta_ = res.x[:p_m]
+        self.alpha_ = res.x[p_m:]
+        return self
 
-    return {
-        "nb_home": nb_h,
-        "nb_away": nb_a,
-        "alpha_home": alpha_h,
-        "alpha_away": alpha_a,
-        "alpha_tot": alpha_tot,
-        "kappa_tot": kappa_tot,
-        "teams": teams,
-        "non_base": non_base,
-        "base_team": base_team,
-        "columns": list(X.columns),
-        "n_matches": len(df),
-        "latest_date": max_date.strftime("%Y-%m-%d"),
-        "league_avg_corners": float(df["TotalCorners"].mean()),
-        "team_profiles": _compute_team_profiles(df, window=10),
-    }
+    def predict_params(self, df):
+        X_m, X_s = self._build_matrices(df)
+        lam = np.exp(np.clip(X_m @ self.beta_, -4.0, 4.5))
+        kap = np.exp(np.clip(X_s @ self.alpha_, -3.0, 7.0))
+        vmr = 1.0 + lam / kap
+        return lam, kap, vmr
 
+    @staticmethod
+    def prob_ou(lam: float, kap: float, corner_line: float) -> tuple[float, float, float]:
+        """Return (p_over, p_under, p_push) for any half or whole line."""
+        p_scipy = kap / (lam + kap)
+        if abs(float(corner_line) - round(float(corner_line))) < 1e-6:
+            c = int(round(float(corner_line)))
+            p_under = float(nbinom.cdf(c - 1, kap, p_scipy)) if c > 0 else 0.0
+            p_push = float(nbinom.pmf(c, kap, p_scipy))
+            p_over = max(0.0, float(1.0 - p_under - p_push))
+            return p_over, p_under, p_push
+        c_floor = int(np.floor(float(corner_line)))
+        p_under = float(nbinom.cdf(c_floor, kap, p_scipy))
+        p_over = max(0.0, float(1.0 - p_under))
+        return p_over, p_under, 0.0
 
-def predict_match_corners(
-    model_bundle: dict,
-    home_team: str,
-    away_team: str,
-    odds_h: float,
-    odds_d: float,
-    odds_a: float,
-    odds_o25: float,
-    odds_u25: float,
-) -> dict:
-    inv_h, inv_d, inv_a = 1.0 / odds_h, 1.0 / odds_d, 1.0 / odds_a
-    ov_1x2 = inv_h + inv_d + inv_a
-    p_home = inv_h / ov_1x2
-    p_away = inv_a / ov_1x2
+    @classmethod
+    def fair_odds_for_line(cls, lam: float, kap: float, corner_line: float):
+        p_over, p_under, p_push = cls.prob_ou(lam, kap, corner_line)
+        non_push = max(1.0 - p_push, 1e-9)
+        fair_over = non_push / p_over if p_over > 1e-9 else np.nan
+        fair_under = non_push / p_under if p_under > 1e-9 else np.nan
+        return p_over, p_under, p_push, fair_over, fair_under
 
-    inv_o, inv_u = 1.0 / odds_o25, 1.0 / odds_u25
-    p_o25 = inv_o / (inv_o + inv_u)
+    @classmethod
+    def fair_odds_ladder(cls, lam: float, kap: float, lines=(8.5, 9.5, 10.5, 11.5)) -> pd.DataFrame:
+        rows = []
+        for ln in lines:
+            po, pu, pp, fo, fu = cls.fair_odds_for_line(lam, kap, ln)
+            rows.append({
+                "Line": ln,
+                "P(Over) %": round(po * 100.0, 1),
+                "Fair Over": round(fo, 2) if pd.notna(fo) else np.nan,
+                "P(Under) %": round(pu * 100.0, 1),
+                "Fair Under": round(fu, 2) if pd.notna(fu) else np.nan,
+            })
+        return pd.DataFrame(rows)
 
-    sup = 2.6 * (p_home - p_away)
-    tg = 2.65 + 2.1 * (p_o25 - 0.50)
+    def predict_fixture(self, encoder, league, tg, sup, home_for, home_ag, away_for, away_ag) -> dict:
+        row = encoder.transform(pd.DataFrame([{
+            "league": league,
+            "TG": float(tg),
+            "SUP": float(sup),
+            "home_for": float(home_for),
+            "home_ag": float(home_ag),
+            "away_for": float(away_for),
+            "away_ag": float(away_ag),
+        }]))
+        lam, kap, vmr = self.predict_params(row)
+        lam, kap, vmr = float(lam[0]), float(kap[0]), float(vmr[0])
 
-    row = {col: 0.0 for col in model_bundle["columns"]}
-    row["const"] = 1.0
-    row["SUP"] = sup
-    row["SUP2"] = sup ** 2
-    row["TG"] = tg
-    if f"H_{home_team}" in row:
-        row[f"H_{home_team}"] = 1.0
-    if f"A_{away_team}" in row:
-        row[f"A_{away_team}"] = 1.0
+        # Approximate home/away split for display
+        h_strength = max(0.5, 0.5 * (float(home_for) + float(away_ag)))
+        a_strength = max(0.5, 0.5 * (float(away_for) + float(home_ag)))
+        base_share = h_strength / (h_strength + a_strength)
+        h_share = float(np.clip(base_share + 0.05 * float(sup), 0.25, 0.78))
 
-    X_pred = pd.DataFrame([row])[model_bundle["columns"]]
-    mu_h = float(model_bundle["nb_home"].predict(X_pred).iloc[0])
-    mu_a = float(model_bundle["nb_away"].predict(X_pred).iloc[0])
-    mu_tot = mu_h + mu_a
-
-    kappa = model_bundle["kappa_tot"]
-    p_nb = kappa / (kappa + mu_tot)
-
-    lines = [8.5, 9.5, 10.5, 11.5]
-    line_probs = {}
-    for line in lines:
-        k_under = int(np.floor(line))
-        p_under = float(nbinom.cdf(k_under, kappa, p_nb))
-        p_over = 1.0 - p_under
-        line_probs[line] = {
-            "p_over": p_over,
-            "p_under": p_under,
-            "fair_over": 1.0 / max(p_over, 1e-6),
-            "fair_under": 1.0 / max(p_under, 1e-6),
+        return {
+            "mu_total": lam,
+            "mu_home": lam * h_share,
+            "mu_away": lam * (1.0 - h_share),
+            "kappa": kap,
+            "vmr": vmr,
+            "TG": float(tg),
+            "SUP": float(sup),
         }
 
-    return {
-        "mu_home": mu_h,
-        "mu_away": mu_a,
-        "mu_total": mu_tot,
-        "kappa": kappa,
-        "p_nb": p_nb,
-        "SUP": sup,
-        "TG": tg,
-        "line_probs": line_probs,
-    }
 
-
-def prob_for_custom_line(pred: dict, line: float) -> tuple[float, float, float]:
-    """Return (p_over, p_under, p_push) for any half or whole corner line."""
-    kappa, p_nb = pred["kappa"], pred["p_nb"]
-    if abs(line - round(line)) < 1e-6:
-        k = int(round(line))
-        p_under = float(nbinom.cdf(k - 1, kappa, p_nb))
-        p_push = float(nbinom.pmf(k, kappa, p_nb))
-        p_over = max(0.0, 1.0 - p_under - p_push)
-        return p_over, p_under, p_push
-    k_under = int(np.floor(line))
-    p_under = float(nbinom.cdf(k_under, kappa, p_nb))
-    return 1.0 - p_under, p_under, 0.0
-
+# ============================================================
+# 4. EV, Staking & Grading Helpers
+# ============================================================
 
 def calculate_ev(model_prob: float, decimal_odds: float, push_prob: float = 0.0) -> float:
     """Expected value % including push refund on whole lines."""
@@ -401,33 +481,48 @@ def calculate_staking(
     model_prob: float,
     decimal_odds: float,
     ev_pct: float,
+    push_prob: float = 0.0,
     flat_unit: float = 100.0,
     bankroll: float = 2000.0,
     sizing_mode: str = "EV Tiers",
+    min_ev_threshold: float = 3.0,
 ) -> dict:
-    """Calculate both Even (Flat) Stake and Confidence-Weighted Stake."""
+    """
+    Calculate Even (Flat) Stake and Confidence-Weighted Stake.
+    Returns PASS ($0.00) whenever EV% is below min_ev_threshold or <= 0.
+    """
+    is_play = (ev_pct >= min_ev_threshold) and (ev_pct > 0.0) and (decimal_odds > 1.0)
     b = max(decimal_odds - 1.0, 1e-6)
-    full_kelly = max(0.0, (model_prob * b - (1.0 - model_prob)) / b)
+    p_loss = max(0.0, 1.0 - model_prob - push_prob)
+    full_kelly = max(0.0, (model_prob * b - p_loss) / b) if is_play else 0.0
     q_kelly_pct = min(full_kelly * 0.25, 0.05)  # Quarter-Kelly capped at 5% bankroll
 
-    if ev_pct >= 12.0:
+    if not is_play:
+        return {
+            "is_play": False,
+            "confidence_tier": "PASS",
+            "kelly_pct": 0.0,
+            "flat_stake": 0.0,
+            "conf_stake": 0.0,
+        }
+
+    if ev_pct >= 10.0:
         tier, mult = "Max (2.0u)", 2.0
-    elif ev_pct >= 8.0:
+    elif ev_pct >= 7.0:
         tier, mult = "High (1.5u)", 1.5
-    elif ev_pct >= 5.0:
+    elif ev_pct >= 4.5:
         tier, mult = "Medium (1.0u)", 1.0
-    elif ev_pct >= 2.0:
-        tier, mult = "Low (0.5u)", 0.5
     else:
-        tier, mult = "Spec (0.25u)", 0.25
+        tier, mult = "Low (0.5u)", 0.5
 
     flat_stake = round(float(flat_unit), 2)
     if sizing_mode == "Quarter-Kelly":
-        conf_stake = round(max(flat_unit * 0.25, bankroll * q_kelly_pct), 2) if ev_pct > 0 else 0.0
+        conf_stake = round(max(flat_unit * 0.25, bankroll * q_kelly_pct), 2)
     else:
         conf_stake = round(flat_unit * mult, 2)
 
     return {
+        "is_play": True,
         "confidence_tier": tier,
         "kelly_pct": round(q_kelly_pct * 100.0, 2),
         "flat_stake": flat_stake,
@@ -435,7 +530,14 @@ def calculate_staking(
     }
 
 
-def grade_bet_outcome(bet_side: str, line: float, actual_total_corners: int, odds: float, flat_stake: float, conf_stake: float) -> dict:
+def grade_bet_outcome(
+    bet_side: str,
+    line: float,
+    actual_total_corners: int,
+    odds: float,
+    flat_stake: float,
+    conf_stake: float,
+) -> dict:
     """Grade Win / Loss / Push and compute both Even and Confidence P/L."""
     if bet_side == "Over":
         if actual_total_corners > line:
@@ -453,11 +555,11 @@ def grade_bet_outcome(bet_side: str, line: float, actual_total_corners: int, odd
             status = "Push"
 
     if status == "Win":
-        flat_pnl = round(flat_stake * (odds - 1.0), 2)
-        conf_pnl = round(conf_stake * (odds - 1.0), 2)
+        flat_pnl = round(flat_stake * (odds - 1.0), 2) if flat_stake else 0.0
+        conf_pnl = round(conf_stake * (odds - 1.0), 2) if conf_stake else 0.0
     elif status == "Loss":
-        flat_pnl = round(-flat_stake, 2)
-        conf_pnl = round(-conf_stake, 2)
+        flat_pnl = round(-flat_stake, 2) if flat_stake else 0.0
+        conf_pnl = round(-conf_stake, 2) if conf_stake else 0.0
     else:
         flat_pnl = 0.0
         conf_pnl = 0.0
@@ -465,15 +567,331 @@ def grade_bet_outcome(bet_side: str, line: float, actual_total_corners: int, odd
     return {"status": status, "flat_pnl": flat_pnl, "conf_pnl": conf_pnl}
 
 
+# ============================================================
+# 5. Historical Data Loading, Venue Features & Training Pipeline
+# ============================================================
+
+def _pick_first_col(df, candidates):
+    present = [c for c in candidates if c in df.columns]
+    if not present:
+        return pd.Series(np.nan, index=df.index, dtype=float)
+    block = df[present].apply(pd.to_numeric, errors="coerce")
+    return block.bfill(axis=1).iloc[:, 0]
+
+
+def _parse_fd_raw(content: bytes, league: str) -> pd.DataFrame:
+    raw = pd.read_csv(io.BytesIO(content), encoding="latin-1", on_bad_lines="skip")
+    if not {"Date", "HomeTeam", "AwayTeam", "HC", "AC"}.issubset(raw.columns):
+        return pd.DataFrame()
+
+    def num_col(col_name):
+        return pd.to_numeric(raw[col_name], errors="coerce") if col_name in raw.columns else np.nan
+
+    out = pd.DataFrame({
+        "Date": pd.to_datetime(raw["Date"], dayfirst=True, format="mixed", errors="coerce"),
+        "league": league,
+        "HomeTeam": raw["HomeTeam"].astype(str).str.strip(),
+        "AwayTeam": raw["AwayTeam"].astype(str).str.strip(),
+        "HC": num_col("HC"),
+        "AC": num_col("AC"),
+        "FTHG": num_col("FTHG"),
+        "FTAG": num_col("FTAG"),
+        "HTHG": num_col("HTHG"),
+        "HTAG": num_col("HTAG"),
+        "HS": num_col("HS"),
+        "AS": num_col("AS"),
+        "HST": num_col("HST"),
+        "AST": num_col("AST"),
+        "HR": num_col("HR"),
+        "AR": num_col("AR"),
+        "odds_h": _pick_first_col(raw, ["PSH", "AvgH", "B365H"]),
+        "odds_d": _pick_first_col(raw, ["PSD", "AvgD", "B365D"]),
+        "odds_a": _pick_first_col(raw, ["PSA", "AvgA", "B365A"]),
+        "odds_o": _pick_first_col(raw, ["P>2.5", "Avg>2.5", "B365>2.5"]),
+        "odds_u": _pick_first_col(raw, ["P<2.5", "Avg<2.5", "B365<2.5"]),
+    })
+    out = out.dropna(subset=["Date", "HomeTeam", "AwayTeam", "HC", "AC"]).copy()
+    out["total_corners"] = out["HC"] + out["AC"]
+    return out
+
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def fetch_all_football_data(seasons=DEFAULT_SEASONS) -> tuple[pd.DataFrame, list[str]]:
+    """Fetch Big Five league corner, goal, shot, card & odds CSVs from football-data.co.uk."""
+    frames = []
+    notes = []
+    headers = {"User-Agent": "Mozilla/5.0"}
+
+    for league, cfg in LEAGUE_CONFIG.items():
+        code = cfg["fd_code"]
+        loaded = 0
+        for season in seasons:
+            url = f"https://www.football-data.co.uk/mmz4281/{season}/{code}.csv"
+            try:
+                resp = requests.get(url, headers=headers, timeout=12)
+                if resp.status_code != 200 or len(resp.content) < 200:
+                    continue
+                out = _parse_fd_raw(resp.content, league)
+                if out.empty:
+                    continue
+                odds_cols = ["odds_h", "odds_d", "odds_a", "odds_o", "odds_u"]
+                out = out.dropna(subset=odds_cols)
+                out = out[(out[odds_cols] > 1.0).all(axis=1)]
+                frames.append(out)
+                loaded += len(out)
+            except Exception as exc:
+                notes.append(f"{league} {season}: {type(exc).__name__}")
+        notes.append(f"{league}: {loaded} matches")
+
+    if not frames:
+        return pd.DataFrame(), notes
+
+    combined = pd.concat(frames, ignore_index=True).sort_values("Date").reset_index(drop=True)
+    return combined, notes
+
+
+def fetch_latest_results_fresh(league_name: str, seasons=("2627", "2526")) -> pd.DataFrame:
+    """Uncached fresh fetch specifically for the Check & Auto-Settle button."""
+    if league_name not in LEAGUE_CONFIG:
+        return pd.DataFrame()
+    code = LEAGUE_CONFIG[league_name]["fd_code"]
+    headers = {"User-Agent": "Mozilla/5.0"}
+    dfs = []
+    for season in seasons:
+        url = f"https://www.football-data.co.uk/mmz4281/{season}/{code}.csv"
+        try:
+            resp = requests.get(url, headers=headers, timeout=15)
+            if resp.status_code != 200 or len(resp.content) < 200:
+                continue
+            df = _parse_fd_raw(resp.content, league_name)
+            if not df.empty:
+                dfs.append(df)
+        except Exception:
+            continue
+    if not dfs:
+        return pd.DataFrame()
+    return pd.concat(dfs, ignore_index=True).sort_values("Date").reset_index(drop=True)
+
+
+def add_rolling_team_features(df, window=10, venue_window=8, venue_shrink=3.0, min_prior=3):
+    """
+    Leak-free venue-shrunk rolling averages for corners WON/CONCEDED,
+    plus last-10 corner-driver profiles (shots, blocked+off-target, HT 0-0, no-goal).
+    """
+    work = df.sort_values("Date").reset_index(drop=True).copy()
+    work["match_idx"] = np.arange(len(work))
+
+    home_app = work[["match_idx", "Date", "league", "HomeTeam", "HC", "AC", "HS", "HST", "HTHG", "HTAG", "FTHG"]].rename(
+        columns={"HomeTeam": "team", "HC": "c_for", "AC": "c_ag", "HS": "s_for", "HST": "sot_for", "FTHG": "g_for"}
+    )
+    home_app["side"] = "H"
+
+    away_app = work[["match_idx", "Date", "league", "AwayTeam", "AC", "HC", "AS", "AST", "HTHG", "HTAG", "FTAG"]].rename(
+        columns={"AwayTeam": "team", "AC": "c_for", "HC": "c_ag", "AS": "s_for", "AST": "sot_for", "FTAG": "g_for"}
+    )
+    away_app["side"] = "A"
+
+    long_df = pd.concat([home_app, away_app], ignore_index=True)
+    long_df = long_df.sort_values(["Date", "match_idx"]).reset_index(drop=True)
+
+    # Strictly prior overall rolling
+    grp = long_df.groupby("team")
+    long_df["ov_for"] = grp["c_for"].transform(lambda s: s.shift(1).rolling(window, min_periods=1).mean())
+    long_df["ov_ag"] = grp["c_ag"].transform(lambda s: s.shift(1).rolling(window, min_periods=1).mean())
+    long_df["prior_games"] = grp.cumcount()
+
+    # Strictly prior venue rolling
+    vgrp = long_df.groupby(["team", "side"])
+    long_df["v_for"] = vgrp["c_for"].transform(lambda s: s.shift(1).rolling(venue_window, min_periods=1).mean())
+    long_df["v_ag"] = vgrp["c_ag"].transform(lambda s: s.shift(1).rolling(venue_window, min_periods=1).mean())
+    v_n = vgrp.cumcount().clip(upper=venue_window).astype(float)
+
+    long_df["eff_for"] = (v_n * long_df["v_for"].fillna(long_df["ov_for"]) + venue_shrink * long_df["ov_for"]) / (v_n + venue_shrink)
+    long_df["eff_ag"] = (v_n * long_df["v_ag"].fillna(long_df["ov_ag"]) + venue_shrink * long_df["ov_ag"]) / (v_n + venue_shrink)
+
+    h_feat = long_df[long_df["side"] == "H"][["match_idx", "eff_for", "eff_ag", "prior_games"]].rename(
+        columns={"eff_for": "home_for", "eff_ag": "home_ag", "prior_games": "home_prior"}
+    )
+    a_feat = long_df[long_df["side"] == "A"][["match_idx", "eff_for", "eff_ag", "prior_games"]].rename(
+        columns={"eff_for": "away_for", "eff_ag": "away_ag", "prior_games": "away_prior"}
+    )
+
+    work = work.merge(h_feat, on="match_idx", how="left").merge(a_feat, on="match_idx", how="left")
+
+    # Latest team profile (including most recent completed match) for upcoming predictions
+    team_stats = {}
+    league_defaults = {}
+    for lg, lg_grp in long_df.groupby("league"):
+        h_lg = lg_grp[lg_grp["side"] == "H"]
+        a_lg = lg_grp[lg_grp["side"] == "A"]
+        league_defaults[lg] = {
+            "home_for": round(float(h_lg["c_for"].mean()), 2),
+            "home_ag": round(float(h_lg["c_ag"].mean()), 2),
+            "away_for": round(float(a_lg["c_for"].mean()), 2),
+            "away_ag": round(float(a_lg["c_ag"].mean()), 2),
+        }
+
+        lg_dict = {}
+        for tm, tgrp in lg_grp.groupby("team"):
+            tail_all = tgrp.tail(window)
+            ov_f = float(tail_all["c_for"].mean())
+            ov_a = float(tail_all["c_ag"].mean())
+
+            h_sub = tgrp[tgrp["side"] == "H"].tail(venue_window)
+            a_sub = tgrp[tgrp["side"] == "A"].tail(venue_window)
+            nh, na = float(len(h_sub)), float(len(a_sub))
+
+            hf = (nh * float(h_sub["c_for"].mean()) + venue_shrink * ov_f) / (nh + venue_shrink) if nh > 0 else ov_f
+            ha = (nh * float(h_sub["c_ag"].mean()) + venue_shrink * ov_a) / (nh + venue_shrink) if nh > 0 else ov_a
+            af = (na * float(a_sub["c_for"].mean()) + venue_shrink * ov_f) / (na + venue_shrink) if na > 0 else ov_f
+            aa = (na * float(a_sub["c_ag"].mean()) + venue_shrink * ov_a) / (na + venue_shrink) if na > 0 else ov_a
+
+            s_for = tail_all["s_for"].to_numpy(dtype=float)
+            sot_for = tail_all["sot_for"].to_numpy(dtype=float)
+            off_blk = s_for - sot_for
+            ht_00 = (tail_all["HTHG"] == 0) & (tail_all["HTAG"] == 0)
+            no_g = tail_all["g_for"] == 0
+
+            lg_dict[tm] = {
+                "home_for": round(hf, 2),
+                "home_ag": round(ha, 2),
+                "away_for": round(af, 2),
+                "away_ag": round(aa, 2),
+                "avg_corners_for": round(ov_f, 2),
+                "avg_corners_ag": round(ov_a, 2),
+                "avg_shots_for": round(float(np.nanmean(s_for)), 1) if not np.all(np.isnan(s_for)) else np.nan,
+                "avg_blocked_off_shots": round(float(np.nanmean(off_blk)), 1) if not np.all(np.isnan(off_blk)) else np.nan,
+                "ht_0_0_rate": float(np.nanmean(ht_00)) if tail_all["HTHG"].notna().any() else np.nan,
+                "no_goal_rate": float(np.nanmean(no_g)) if tail_all["g_for"].notna().any() else np.nan,
+                "games": int(len(tgrp)),
+            }
+        team_stats[lg] = lg_dict
+
+    filtered = work[(work["home_prior"] >= min_prior) & (work["away_prior"] >= min_prior)].copy()
+    return filtered.reset_index(drop=True), team_stats, league_defaults
+
+
+def get_team_venue_stats(team_stats, league_defaults, league, team, side="H"):
+    """Return (corners_for, corners_conceded, matched_bool, canonical_name)."""
+    lg_map = team_stats.get(league, {})
+    canonical, matched = normalize_team_name(team, lg_map.keys())
+    if matched and canonical in lg_map:
+        st_rec = lg_map[canonical]
+        if side == "H":
+            return st_rec["home_for"], st_rec["home_ag"], True, canonical
+        return st_rec["away_for"], st_rec["away_ag"], True, canonical
+
+    fb = league_defaults.get(league, {"home_for": 5.4, "home_ag": 4.4, "away_for": 4.4, "away_ag": 5.4})
+    if side == "H":
+        return fb["home_for"], fb["home_ag"], False, canonical
+    return fb["away_for"], fb["away_ag"], False, canonical
+
+
+@st.cache_resource(show_spinner=False)
+def train_polyu_bundle(_raw_df: pd.DataFrame, n_rows: int, max_date_str: str) -> dict:
+    """Train leak-free PolyU Negative Binomial + Shape model across Big Five leagues."""
+    df = _raw_df.sort_values("Date").reset_index(drop=True).copy()
+
+    tgs, sups = [], []
+    for row in df.itertuples(index=False):
+        tg, sup = extract_tg_sup(
+            [row.odds_h, row.odds_d, row.odds_a],
+            [row.odds_o, row.odds_u],
+            goal_line=2.5,
+        )
+        tgs.append(tg)
+        sups.append(sup)
+    df["TG"] = tgs
+    df["SUP"] = sups
+
+    feat_df, team_stats, league_defaults = add_rolling_team_features(df, window=10, venue_window=8, min_prior=3)
+
+    n = len(feat_df)
+    i_pre = int(n * 0.30)
+    i_trn = int(n * 0.80)
+
+    pretrain_df = feat_df.iloc[:i_pre]
+    train_df = feat_df.iloc[i_pre:i_trn]
+    test_df = feat_df.iloc[i_trn:]
+
+    encoder = LeagueTargetEncoder(m_mean=50.0, m_shape=100.0).fit(pretrain_df)
+    train_enc = encoder.transform(train_df)
+    test_enc = encoder.transform(test_df)
+
+    model = PolyUNegBinCornerModel(l2_reg=1e-2).fit(train_enc)
+
+    lam_te, kap_te, _ = model.predict_params(test_enc)
+    y_te = test_enc["total_corners"].to_numpy(dtype=float)
+    base_mu_te = np.exp(test_enc["enc_league_mean"].to_numpy(dtype=float))
+
+    mae_model = float(np.mean(np.abs(y_te - lam_te)))
+    mae_base = float(np.mean(np.abs(y_te - base_mu_te)))
+
+    y_over95 = (y_te > 9.5).astype(float)
+    p_over95 = np.clip(np.array([model.prob_ou(l, k, 9.5)[0] for l, k in zip(lam_te, kap_te)]), 1e-6, 1 - 1e-6)
+    brier_95 = float(np.mean((y_over95 - p_over95) ** 2))
+    logloss_95 = float(-np.mean(y_over95 * np.log(p_over95) + (1.0 - y_over95) * np.log(1.0 - p_over95)))
+
+    lg_rows = []
+    league_info = {}
+    for lg, grp in feat_df.groupby("league"):
+        yc = grp["total_corners"].to_numpy(dtype=float)
+        mu_k = float(yc.mean())
+        vmr_k = float(yc.var(ddof=1) / mu_k) if mu_k > 0 else np.nan
+        enc_kap = float(np.exp(encoder.shape_map_.get(lg, encoder.global_log_kappa_)))
+        latest_lg_dt = grp["Date"].max().strftime("%Y-%m-%d")
+        league_info[lg] = {
+            "matches": len(yc),
+            "avg_corners": mu_k,
+            "vmr": vmr_k,
+            "kappa": enc_kap,
+            "latest_date": latest_lg_dt,
+        }
+        lg_rows.append({
+            "League": lg,
+            "Matches": len(yc),
+            "Avg Corners": round(mu_k, 2),
+            "Var/Mean (VMR)": round(vmr_k, 3),
+            "Enc. Kappa": round(enc_kap, 1),
+            "Latest Match": latest_lg_dt,
+        })
+
+    league_summary = pd.DataFrame(lg_rows).sort_values("Avg Corners", ascending=False).reset_index(drop=True)
+
+    return {
+        "model": model,
+        "encoder": encoder,
+        "team_stats": team_stats,
+        "league_defaults": league_defaults,
+        "league_info": league_info,
+        "league_summary": league_summary,
+        "metrics": {
+            "total_matches": n,
+            "test_n": len(test_df),
+            "mae_model": mae_model,
+            "mae_baseline": mae_base,
+            "brier_95": brier_95,
+            "logloss_95": logloss_95,
+            "date_min": feat_df["Date"].min().strftime("%Y-%m-%d"),
+            "date_max": feat_df["Date"].max().strftime("%Y-%m-%d"),
+        },
+        "updated_at": now_hkt().strftime("%Y-%m-%d %H:%M HKT"),
+    }
+
+
+# ============================================================
+# 6. Auto-Settlement Matching
+# ============================================================
+
 def find_match_result_for_bet(bet_row: pd.Series, results_df: pd.DataFrame) -> dict | None:
-    """Match a pending bet to a finished match in football-data.co.uk within +-2 days."""
+    """Match a pending bet to a finished match in football-data.co.uk within +-3 days."""
     if results_df.empty:
         return None
 
     valid_teams = sorted(set(results_df["HomeTeam"]).union(set(results_df["AwayTeam"])))
-    h_norm = match_team_name(str(bet_row["home_team"]), valid_teams)
-    a_norm = match_team_name(str(bet_row["away_team"]), valid_teams)
-    if not h_norm or not a_norm:
+    h_norm, h_ok = normalize_team_name(str(bet_row["home_team"]), valid_teams)
+    a_norm, a_ok = normalize_team_name(str(bet_row["away_team"]), valid_teams)
+    if not (h_ok and a_ok):
         return None
 
     bet_dt = pd.to_datetime(bet_row["match_date"], errors="coerce")
@@ -503,8 +921,8 @@ def find_match_result_for_bet(bet_row: pd.Series, results_df: pd.DataFrame) -> d
         line=float(bet_row["line"]),
         actual_total_corners=tot_c,
         odds=float(bet_row["odds"]),
-        flat_stake=float(bet_row["flat_stake"]),
-        conf_stake=float(bet_row["conf_stake"]),
+        flat_stake=float(bet_row["flat_stake"] or 0.0),
+        conf_stake=float(bet_row["conf_stake"] or 0.0),
     )
 
     return {
@@ -526,65 +944,164 @@ def find_match_result_for_bet(bet_row: pd.Series, results_df: pd.DataFrame) -> d
     }
 
 
-@st.cache_data(ttl=1800, show_spinner=False)
-def fetch_upcoming_fixtures_and_odds(league_name: str, api_key: str) -> tuple[list[dict], str | None]:
-    """Fetch upcoming fixtures, 1X2 & Goals O/U 2.5 odds from The Odds API."""
+# ============================================================
+# 7. Live Upcoming Fixtures & Odds (The Odds API v4 — EU Only)
+# ============================================================
+
+def _extract_eu_prices(bookmakers, home_team, away_team):
+    """Prioritize Pinnacle; fall back to EU bookmaker median."""
+    def parse_one(bm):
+        h2h = None
+        totals = None
+        for mkt in bm.get("markets", []):
+            key = mkt.get("key")
+            outcomes = mkt.get("outcomes", [])
+            if key == "h2h":
+                o_h = o_d = o_a = None
+                for oc in outcomes:
+                    nm = str(oc.get("name", "")).strip()
+                    pr = oc.get("price")
+                    if pr is None or pr <= 1.0:
+                        continue
+                    if nm == home_team:
+                        o_h = float(pr)
+                    elif nm == away_team:
+                        o_a = float(pr)
+                    elif nm.lower() == "draw":
+                        o_d = float(pr)
+                if o_h and o_d and o_a:
+                    h2h = (o_h, o_d, o_a)
+            elif key == "totals":
+                by_pt = {}
+                for oc in outcomes:
+                    nm = str(oc.get("name", "")).strip().lower()
+                    pt = oc.get("point")
+                    pr = oc.get("price")
+                    if pt is None or pr is None or pr <= 1.0:
+                        continue
+                    by_pt.setdefault(float(pt), {})[nm] = float(pr)
+                valid_pts = [pt for pt, d in by_pt.items() if "over" in d and "under" in d]
+                if valid_pts:
+                    best_pt = min(valid_pts, key=lambda x: abs(x - 2.5))
+                    totals = (best_pt, by_pt[best_pt]["over"], by_pt[best_pt]["under"])
+        return h2h, totals
+
+    pinn_h2h = pinn_tot = None
+    all_h2h, all_tot = [], []
+    for bm in bookmakers:
+        h2h, tot = parse_one(bm)
+        if bm.get("key") == "pinnacle":
+            pinn_h2h, pinn_tot = h2h, tot
+        if h2h:
+            all_h2h.append(h2h)
+        if tot:
+            all_tot.append(tot)
+
+    if pinn_h2h and pinn_tot:
+        return pinn_h2h, pinn_tot, "Pinnacle"
+
+    final_h2h, final_tot, parts = pinn_h2h, pinn_tot, []
+    if final_h2h:
+        parts.append("Pinn 1X2")
+    elif all_h2h:
+        final_h2h = tuple(float(x) for x in np.median(np.asarray(all_h2h, dtype=float), axis=0))
+        parts.append("EU 1X2")
+
+    if final_tot:
+        parts.append("Pinn O/U")
+    elif all_tot:
+        pts = [t[0] for t in all_tot]
+        target_pt = min(set(pts), key=lambda p: (abs(p - 2.5), -pts.count(p)))
+        matching = [t for t in all_tot if abs(t[0] - target_pt) < 1e-6]
+        final_tot = (
+            target_pt,
+            float(np.median([t[1] for t in matching])),
+            float(np.median([t[2] for t in matching])),
+        )
+        parts.append("EU O/U")
+
+    if final_h2h and final_tot:
+        return final_h2h, final_tot, " / ".join(parts)
+    return None, None, None
+
+
+def fetch_upcoming_fixtures_and_odds(
+    league_name: str,
+    api_key: str,
+    team_stats: dict,
+    days_ahead: int = 7,
+) -> tuple[list[dict], dict]:
+    """
+    Fetch upcoming fixtures and EU sharp odds (Pinnacle priority).
+    Costs 2 credits per league (regions=eu, markets=h2h,totals).
+    """
+    meta = {"remaining": None, "used": None, "last_cost": None, "error": None}
     if not api_key:
-        return [], "No ODDS_API_KEY configured."
+        meta["error"] = "No ODDS_API_KEY configured."
+        return [], meta
 
     sport_key = LEAGUE_CONFIG[league_name]["odds_key"]
     url = f"https://api.the-odds-api.com/v4/sports/{sport_key}/odds"
     params = {
-        "apiKey": api_key,
-        "regions": "eu,uk",
+        "apiKey": api_key.strip(),
+        "regions": "eu",
         "markets": "h2h,totals",
         "oddsFormat": "decimal",
+        "dateFormat": "iso",
     }
+
     try:
         resp = requests.get(url, params=params, timeout=15)
+        meta["remaining"] = resp.headers.get("x-requests-remaining")
+        meta["used"] = resp.headers.get("x-requests-used")
+        meta["last_cost"] = resp.headers.get("x-requests-last")
         if resp.status_code != 200:
-            return [], f"Odds API error {resp.status_code}: {resp.text[:160]}"
+            meta["error"] = f"Odds API error {resp.status_code}: {resp.text[:160]}"
+            return [], meta
         events = resp.json()
     except Exception as e:
-        return [], f"Odds API request failed: {e}"
+        meta["error"] = f"Odds API request failed: {e}"
+        return [], meta
+
+    now_utc = datetime.now(timezone.utc)
+    cutoff_utc = now_utc + timedelta(days=days_ahead)
+    known_teams = list(team_stats.get(league_name, {}).keys())
 
     parsed = []
     for ev in events:
-        home = ev.get("home_team")
-        away = ev.get("away_team")
-        commence = ev.get("commence_time")
+        comm_str = ev.get("commence_time")
+        if not comm_str:
+            continue
+        comm_utc = pd.to_datetime(comm_str, utc=True).to_pydatetime()
+        if comm_utc < now_utc or comm_utc > cutoff_utc:
+            continue
 
-        h_odds, d_odds, a_odds = [], [], []
-        o25_odds, u25_odds = [], []
+        raw_h = ev.get("home_team", "")
+        raw_a = ev.get("away_team", "")
+        h2h, tot, src = _extract_eu_prices(ev.get("bookmakers", []), raw_h, raw_a)
+        if not h2h or not tot:
+            continue
 
-        for bm in ev.get("bookmakers", []):
-            for mkt in bm.get("markets", []):
-                if mkt["key"] == "h2h":
-                    for o in mkt["outcomes"]:
-                        if o["name"] == home:
-                            h_odds.append(o["price"])
-                        elif o["name"] == away:
-                            a_odds.append(o["price"])
-                        elif o["name"].lower() == "draw":
-                            d_odds.append(o["price"])
-                elif mkt["key"] == "totals":
-                    for o in mkt["outcomes"]:
-                        if abs(float(o.get("point", 0)) - 2.5) < 0.01:
-                            if o["name"] == "Over":
-                                o25_odds.append(o["price"])
-                            elif o["name"] == "Under":
-                                u25_odds.append(o["price"])
+        h_norm, h_ok = normalize_team_name(raw_h, known_teams)
+        a_norm, a_ok = normalize_team_name(raw_a, known_teams)
+        comm_hkt = comm_utc.astimezone(HKT_TZ)
 
-        if h_odds and d_odds and a_odds:
-            parsed.append({
-                "commence_time": commence,
-                "home_api": home,
-                "away_api": away,
-                "odds_h": float(np.median(h_odds)),
-                "odds_d": float(np.median(d_odds)),
-                "odds_a": float(np.median(a_odds)),
-                "odds_o25": float(np.median(o25_odds)) if o25_odds else 1.90,
-                "odds_u25": float(np.median(u25_odds)) if u25_odds else 1.90,
-            })
+        parsed.append({
+            "event_id": ev.get("id", f"{league_name}_{h_norm}_{a_norm}_{comm_hkt.strftime('%Y%m%d')}"),
+            "kickoff_hkt": comm_hkt.strftime("%Y-%m-%d %H:%M"),
+            "match_date": comm_hkt.strftime("%Y-%m-%d"),
+            "league": league_name,
+            "home_team": h_norm,
+            "away_team": a_norm,
+            "stats_matched": bool(h_ok and a_ok),
+            "odds_source": src,
+            "odds_h": round(h2h[0], 3),
+            "odds_d": round(h2h[1], 3),
+            "odds_a": round(h2h[2], 3),
+            "goal_line": float(tot[0]),
+            "odds_o": round(tot[1], 3),
+            "odds_u": round(tot[2], 3),
+        })
 
-    return parsed, None
+    parsed.sort(key=lambda x: x["kickoff_hkt"])
+    return parsed, meta
