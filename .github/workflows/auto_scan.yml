@@ -1,10 +1,10 @@
-name: Auto Corner Scan & Settle (Daily)
+name: Auto Corner Scan & Settle (<400 credits/mo)
 
 on:
   schedule:
-    # Runs ONCE per day at 10:00 UTC (18:00 HKT).
-    # Want to save even more credits? Change to "0 10 * * 5,6,0,1" (Fri-Mon only).
-    - cron: "0 10 * * *"
+    # Runs 5 days/week (Wed, Fri, Sat, Sun, Mon) at 10:00 UTC (18:00 HKT)
+    # Budget: ~22 runs x 8 fixture credits (~176) + ~160-175 corner calls ≈ 335-350 credits/mo
+    - cron: "0 10 * * 3,5,6,0,1"
   workflow_dispatch:
 
 permissions:
@@ -46,8 +46,8 @@ jobs:
           SIZING_MODE: "EV Tiers"
           CORNER_REGIONS: "eu"
           WIN_MIN_HOURS: "1.0"
-          WIN_MAX_HOURS: "25.0"
+          WIN_MAX_HOURS: "24.0"
           SKIP_LOW_SIGNAL_LEAGUES: "true"
-          MAX_EVENT_CALLS_PER_RUN: "25"
-          MIN_REMAINING_CREDITS: "50"
+          MAX_EVENT_CALLS_PER_RUN: "15"
+          MIN_REMAINING_CREDITS: "100"
         run: python auto_scan_job.py
