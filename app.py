@@ -19,6 +19,7 @@ from db import (
 from model import (
     HKT_TZ,
     LEAGUE_CONFIG,
+    build_corner_level_tables,
     calculate_ev,
     calculate_staking,
     evaluate_holdout_play_worth,
@@ -279,15 +280,15 @@ selected_league = st.sidebar.selectbox("Select League", list(LEAGUE_CONFIG.keys(
 st.sidebar.subheader("Live Prediction Engine")
 model_mode = st.sidebar.radio(
     "Active Live Model (Tabs 1–2 & Auto Book)",
-    ["Production (100% Up-to-Date)", "Validation Split (30/50 Frozen)"],
+    ["Production (100% Up-to-Date)", "Validation Split (Causal 50%)"],
     index=0,
     help=(
         "Production trains through the latest match using causal 120d half-life decayed league anchors "
-        "(recommended for live betting). Validation Split uses the frozen 30/50 split from Tab 4."
+        "(recommended for live betting). Validation Split uses the Tab 4 model frozen at Train 50%."
     ),
 )
 use_prod_model = model_mode.startswith("Production")
-model_tag = "Prod 100%" if use_prod_model else "Split 30/50"
+model_tag = "Prod 100%" if use_prod_model else "Val 50%"
 
 st.sidebar.subheader("Staking & Confidence Settings")
 flat_unit = st.sidebar.number_input("Even (Flat) Bet Size ($)", min_value=10.0, max_value=10000.0, value=100.0, step=10.0)
@@ -1411,6 +1412,73 @@ def _render_ledger_section(df_sub: pd.DataFrame, key_prefix: str, empty_msg: str
             else:
                 st.caption("Match stats will populate automatically when bets settle.")
 
+        def _roi_breakdown(df_in: pd.DataFrame, group_col: str, label: str) -> pd.DataFrame:
+            rows = []
+            grp_iter = (
+                df_in.groupby(group_col, dropna=False, observed=True)
+                if isinstance(df_in[group_col].dtype, pd.CategoricalDtype)
+                else df_in.groupby(group_col, dropna=False)
+            )
+            for key_val, grp in grp_iter:
+                if grp.empty:
+                    continue
+                w = int((grp["status"] == "Win").sum())
+                l = int((grp["status"] == "Loss").sum())
+                f_s = float(pd.to_numeric(grp["flat_stake"], errors="coerce").fillna(0).sum())
+                f_p = float(pd.to_numeric(grp["flat_pnl"], errors="coerce").fillna(0).sum())
+                c_s = float(pd.to_numeric(grp["conf_stake"], errors="coerce").fillna(0).sum())
+                c_p = float(pd.to_numeric(grp["conf_pnl"], errors="coerce").fillna(0).sum())
+                rows.append({
+                    label: "Unlabeled" if pd.isna(key_val) else str(key_val),
+                    "Bets": len(grp),
+                    "Win %": f"{(w / max(w + l, 1)) * 100:.1f}%",
+                    "Flat P/L": round(f_p, 2),
+                    "Flat ROI %": round((f_p / f_s) * 100.0, 1) if f_s > 0 else 0.0,
+                    "Conf ROI %": round((c_p / c_s) * 100.0, 1) if c_s > 0 else 0.0,
+                })
+            return pd.DataFrame(rows).sort_values("Flat ROI %", ascending=False).reset_index(drop=True)
+
+        st.markdown("**Real Settled ROI% Breakdown (Actual Logged Odds)**")
+        r1, r2, r3 = st.columns(3)
+        with r1:
+            st.caption("By League")
+            render_copyable_table(
+                _roi_breakdown(settled, "league", "League"),
+                formatters={
+                    "Flat P/L": _num_fmt(2, prefix="$", signed=True),
+                    "Flat ROI %": _num_fmt(1, suffix="%", signed=True),
+                    "Conf ROI %": _num_fmt(1, suffix="%", signed=True),
+                },
+            )
+        with r2:
+            st.caption("By Corner Line")
+            render_copyable_table(
+                _roi_breakdown(settled, "line", "Line"),
+                formatters={
+                    "Flat P/L": _num_fmt(2, prefix="$", signed=True),
+                    "Flat ROI %": _num_fmt(1, suffix="%", signed=True),
+                    "Conf ROI %": _num_fmt(1, suffix="%", signed=True),
+                },
+            )
+        with r3:
+            st.caption("By Odds Band")
+            odds_num = pd.to_numeric(settled["odds"], errors="coerce")
+            settled_ob = settled.copy()
+            settled_ob["odds_band"] = pd.cut(
+                odds_num,
+                bins=[0.0, 1.65, 1.85, 2.05, 100.0],
+                labels=["< 1.65", "1.65–1.85", "1.85–2.05", "2.05+"],
+                include_lowest=True,
+            )
+            render_copyable_table(
+                _roi_breakdown(settled_ob, "odds_band", "Odds Band"),
+                formatters={
+                    "Flat P/L": _num_fmt(2, prefix="$", signed=True),
+                    "Flat ROI %": _num_fmt(1, suffix="%", signed=True),
+                    "Conf ROI %": _num_fmt(1, suffix="%", signed=True),
+                },
+            )
+
     st.markdown("---")
     st.markdown("#### Full Bet Ledger & Tactical Stats Editor")
     st.caption(
@@ -1726,12 +1794,13 @@ with tab_diag:
         f"{mt['test_date_min']} to {mt['test_date_max']}",
     )
     st.caption(
-        f"**Chronological Validation Splits (Tab 4):** Pre-Train 30% ({mt['pre_n']:,} matches, {mt['pre_date_min']} → {mt['pre_date_max']}) "
-        f"for league baseline & κ | Train 50% ({mt['train_n']:,} matches, {mt['train_date_min']} → {mt['train_date_max']}) "
-        f"for β / α weights | Holdout 20% ({mt['test_n']:,} unseen future matches, {mt['test_date_min']} → {mt['test_date_max']}). "
+        f"**Causal Validation Architecture (Matches Production):** Warm-up 30% ({mt['pre_n']:,} matches, {mt['pre_date_min']} → {mt['pre_date_max']}) | "
+        f"Train 50% ({mt['train_n']:,} matches, {mt['train_date_min']} → {mt['train_date_max']}) for β / κ̂ & Signal Tiers | "
+        f"Holdout 20% ({mt['test_n']:,} unseen future matches, {mt['test_date_min']} → {mt['test_date_max']}) scored with strictly past **120d HL** monthly offsets "
+        f"(vs. `Holdout Ref (Frozen 30%)` baseline). "
         f"**Live Production Engine:** causal **{prod_meta['anchor_mode']}** trained on {prod_meta['train_n']:,} matches "
-        f"({prod_meta['train_date_min']} → {prod_meta['train_date_max']}), live anchors from {prod_meta['anchor_n']:,} recent matches. "
-        "All tables below are plain HTML and copy cleanly with `Ctrl+A`."
+        f"({prod_meta['train_date_min']} → {prod_meta['train_date_max']}). "
+        "Signal Tiers (strict Train 50%): `🟢 Strong` (AUC≥0.58 & r≥0.14 & |gap|<3%) · `🟡 Watch / Weak` · `🔴 Low-Signal` (AUC<0.55 or r<0.08)."
     )
 
     st.markdown("**1. Train (50%) vs. Holdout (20%) vs. Combined (70%) Summary**")
@@ -1797,14 +1866,29 @@ with tab_diag:
             },
         )
 
-        st.markdown(f"**4. Corner-Level Big (b) / Small (s) Win Rates by League ({val_label})**")
-        cl_df = cl_eval_map[val_key]
-        lg_filter = st.multiselect(
-            "Filter Leagues",
-            list(LEAGUE_CONFIG.keys()),
-            default=list(LEAGUE_CONFIG.keys()),
-            key="tab4_cl_lg_filter",
+        st.markdown(f"**4. Corner-Level Big (b) / Small (s) Win Rates & Sim ROI% ({val_label})**")
+        vc1, vc2 = st.columns([1.4, 2.0])
+        with vc1:
+            vig_label = st.radio(
+                "Synthetic Bookmaker Margin (for Sim ROI%)",
+                ["5% (Pinnacle-like)", "7% (HKJC-like)"],
+                horizontal=True,
+                key="tab4_vig_opt",
+            )
+            vig_margin = 0.05 if vig_label.startswith("5%") else 0.07
+        with vc2:
+            lg_filter = st.multiselect(
+                "Filter Leagues",
+                list(LEAGUE_CONFIG.keys()),
+                default=list(LEAGUE_CONFIG.keys()),
+                key="tab4_cl_lg_filter",
+            )
+        st.caption(
+            f"`Sim ROI%` benchmarks against synthetic static league-average odds `1 / (Raw% × {1 + vig_margin:.2f})` "
+            "(no historical corner odds in football-data.co.uk). Real market ROI% lives in **Tab 3 (Bet Ledger)**."
         )
+        cl_map_vig = build_corner_level_tables(bundle["eval_predictions"], vig_margin=vig_margin)
+        cl_df = cl_map_vig[val_key]
         render_copyable_table(
             cl_df[cl_df["League"].isin(lg_filter)].reset_index(drop=True),
             formatters={"Line": _num_fmt(1)},

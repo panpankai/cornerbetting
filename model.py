@@ -1117,6 +1117,23 @@ def _fmt_wn_be(wins: int, total: int) -> str:
     return f"{wins}/{total} ({pct:.1f}% | BE {be_str})"
 
 
+def _sim_roi_pct(model_wins: int, model_total: int, raw_pct_frac: float, vig_margin: float) -> float:
+    if model_total <= 0 or not np.isfinite(raw_pct_frac) or raw_pct_frac <= 0.0:
+        return np.nan
+    synth_odds = max(1.01, 1.0 / max(raw_pct_frac * (1.0 + vig_margin), 1e-6))
+    return ((model_wins / model_total) * synth_odds - 1.0) * 100.0
+
+
+def _fmt_wn_roi(wins: int, total: int, raw_pct_frac: float, vig_margin: float) -> str:
+    if total <= 0:
+        return "0/0 (—)"
+    pct = wins / total * 100.0
+    roi = _sim_roi_pct(wins, total, raw_pct_frac, vig_margin)
+    if np.isfinite(roi):
+        return f"{wins}/{total} ({pct:.1f}% | Sim {roi:+.1f}%)"
+    return f"{wins}/{total} ({pct:.1f}%)"
+
+
 def _compute_causal_league_encoding(
     feat_df: pd.DataFrame,
     m_mean: float = 50.0,
@@ -1253,10 +1270,15 @@ def _evaluate_split(
     return summary, line_rows, pred_df, raw_metrics
 
 
-def _compute_league_quality(eval_predictions: pd.DataFrame) -> dict:
-    """Classify each league's historical signal tier from Combined (70%) Train+Holdout predictions."""
+def _compute_league_quality(train_predictions: pd.DataFrame) -> dict:
+    """
+    Classify each league's signal tier strictly from Train (50%) predictions (zero Holdout peeking):
+      - Red (Low-Signal): AUC < 0.55 or r < 0.08
+      - Amber (Watch / Weak): AUC < 0.58 or r < 0.14 or |O9.5 gap| >= 3.0% or Log-Loss gain < 0
+      - Green (Strong): AUC >= 0.58 and r >= 0.14 and |O9.5 gap| < 3.0% and Log-Loss gain >= 0
+    """
     league_quality = {}
-    for lg, grp in eval_predictions.groupby("league"):
+    for lg, grp in train_predictions.groupby("league"):
         y = grp["actual_corners"].to_numpy(dtype=float)
         lam = grp["pred_lambda"].to_numpy(dtype=float)
         p95 = np.clip(grp["p_over_9_5"].to_numpy(dtype=float), 1e-6, 1.0 - 1e-6)
@@ -1269,10 +1291,10 @@ def _compute_league_quality(eval_predictions: pd.DataFrame) -> dict:
         ll_gain = ll_naive - ll_mod
         gap95_pct = (rate95 - float(p95.mean())) * 100.0
 
-        if corr < 0.05 or (pd.notna(auc95) and auc95 < 0.525):
+        if corr < 0.08 or (pd.notna(auc95) and auc95 < 0.55):
             tier, badge = "red", "🔴 Low-Signal"
-        elif abs(gap95_pct) >= 3.0 or ll_gain < 0.0:
-            tier, badge = "amber", "🟡 Watch Bias"
+        elif corr < 0.14 or (pd.notna(auc95) and auc95 < 0.58) or abs(gap95_pct) >= 3.0 or ll_gain < 0.0:
+            tier, badge = "amber", "🟡 Watch / Weak"
         else:
             tier, badge = "green", "🟢 Strong"
 
@@ -1335,10 +1357,10 @@ def _build_calibration_table(sub_df: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(cal_rows)
 
 
-def _build_corner_level_stats(eval_predictions: pd.DataFrame):
+def _build_corner_level_stats(eval_predictions: pd.DataFrame, vig_margin: float = 0.05):
     """
-    Build per-league Big (Over / b) and Small (Under / s) win rates with inline Break-Even odds
-    across corner lines (7.5–12.5) for Train (50%), Holdout (20%), and Combined (70%) slices.
+    Build per-league Big (Over / b) and Small (Under / s) win rates with Break-Even odds
+    and vig-adjusted synthetic benchmark ROI% (vs static league-average odds with `vig_margin`).
     """
     corner_level_stats = {"train": {}, "holdout": {}, "combined": {}}
     corner_level_rows = {"train": [], "holdout": [], "combined": []}
@@ -1362,6 +1384,8 @@ def _build_corner_level_stats(eval_predictions: pd.DataFrame):
 
                 ov_raw_w = int(y_o.sum())
                 un_raw_w = int(y_u.sum())
+                ov_raw_frac = (ov_raw_w / n_tot) if n_tot else np.nan
+                un_raw_frac = (un_raw_w / n_tot) if n_tot else np.nan
 
                 ov_dir_m = p_o >= 0.50
                 un_dir_m = p_u > 0.50
@@ -1373,7 +1397,7 @@ def _build_corner_level_stats(eval_predictions: pd.DataFrame):
                 ov_hc_n, ov_hc_w = int(ov_hc_m.sum()), int((y_o & ov_hc_m).sum())
                 un_hc_n, un_hc_w = int(un_hc_m.sum()), int((y_u & un_hc_m).sum())
 
-                def _pack(rw, rn, dw, dn, hw, hn):
+                def _pack(rw, rn, dw, dn, hw, hn, r_frac):
                     return {
                         "raw_w": rw, "raw_n": rn,
                         "raw_pct": (rw / rn * 100.0) if rn else np.nan,
@@ -1381,14 +1405,16 @@ def _build_corner_level_stats(eval_predictions: pd.DataFrame):
                         "dir_w": dw, "dir_n": dn,
                         "dir_pct": (dw / dn * 100.0) if dn else np.nan,
                         "dir_be": (dn / dw) if dw else np.nan,
+                        "dir_sim_roi": _sim_roi_pct(dw, dn, r_frac, vig_margin),
                         "hc_w": hw, "hc_n": hn,
                         "hc_pct": (hw / hn * 100.0) if hn else np.nan,
                         "hc_be": (hn / hw) if hw else np.nan,
+                        "hc_sim_roi": _sim_roi_pct(hw, hn, r_frac, vig_margin),
                     }
 
                 corner_level_stats[sp_key][lg][ln] = {
-                    "Over": _pack(ov_raw_w, n_tot, ov_dir_w, ov_dir_n, ov_hc_w, ov_hc_n),
-                    "Under": _pack(un_raw_w, n_tot, un_dir_w, un_dir_n, un_hc_w, un_hc_n),
+                    "Over": _pack(ov_raw_w, n_tot, ov_dir_w, ov_dir_n, ov_hc_w, ov_hc_n, ov_raw_frac),
+                    "Under": _pack(un_raw_w, n_tot, un_dir_w, un_dir_n, un_hc_w, un_hc_n, un_raw_frac),
                 }
 
                 corner_level_rows[sp_key].append({
@@ -1396,10 +1422,10 @@ def _build_corner_level_stats(eval_predictions: pd.DataFrame):
                     "Line": ln,
                     "Big Raw (b)": _fmt_wn_be(ov_raw_w, n_tot),
                     "Small Raw (s)": _fmt_wn_be(un_raw_w, n_tot),
-                    "Model Big (P≥50%)": _fmt_wn_be(ov_dir_w, ov_dir_n),
-                    "Model Small (P<50%)": _fmt_wn_be(un_dir_w, un_dir_n),
-                    "High-Conv Big (P≥55%)": _fmt_wn_be(ov_hc_w, ov_hc_n),
-                    "High-Conv Small (P≥55%)": _fmt_wn_be(un_hc_w, un_hc_n),
+                    "Model Big (P≥50%)": _fmt_wn_roi(ov_dir_w, ov_dir_n, ov_raw_frac, vig_margin),
+                    "Model Small (P<50%)": _fmt_wn_roi(un_dir_w, un_dir_n, un_raw_frac, vig_margin),
+                    "High-Conv Big (P≥55%)": _fmt_wn_roi(ov_hc_w, ov_hc_n, ov_raw_frac, vig_margin),
+                    "High-Conv Small (P≥55%)": _fmt_wn_roi(un_hc_w, un_hc_n, un_raw_frac, vig_margin),
                 })
 
     return (
@@ -1408,6 +1434,12 @@ def _build_corner_level_stats(eval_predictions: pd.DataFrame):
         pd.DataFrame(corner_level_rows["holdout"]),
         pd.DataFrame(corner_level_rows["combined"]),
     )
+
+
+def build_corner_level_tables(eval_predictions: pd.DataFrame, vig_margin: float = 0.05) -> dict:
+    """Public helper for Tab 1 / Tab 4 to toggle synthetic vig benchmark (e.g. 5% vs 7%)."""
+    _, tr_df, ho_df, cb_df = _build_corner_level_stats(eval_predictions, vig_margin=vig_margin)
+    return {"train": tr_df, "holdout": ho_df, "combined": cb_df}
 
 
 def evaluate_holdout_play_worth(
@@ -1526,18 +1558,38 @@ def train_polyu_bundle(_raw_df: pd.DataFrame, n_rows: int, max_date_str: str) ->
     i_pre = int(n * 0.30)
     i_trn = int(n * 0.80)
 
+    # Causal 120d-HL monthly league encoding (strictly past < month_start for every match)
+    prod_hl_days = 120.0
+    causal_df = _compute_causal_league_encoding(
+        feat_df, m_mean=50.0, m_shape=100.0, rolling_days=730, half_life_days=prod_hl_days
+    )
+
     pretrain_df = feat_df.iloc[:i_pre]
-    train_df = feat_df.iloc[i_pre:i_trn]
-    test_df = feat_df.iloc[i_trn:]
+    train_causal_df = causal_df.iloc[i_pre:i_trn]
+    test_causal_df = causal_df.iloc[i_trn:]
 
-    # 1) Strict Validation Model (30% / 50% / 20%)
-    encoder = LeagueTargetEncoder(m_mean=50.0, m_shape=100.0, kappa_cap=80.0).fit(pretrain_df)
-    train_enc = encoder.transform(train_df)
-    test_enc = encoder.transform(test_df)
-    model = PolyUNegBinCornerModel(l2_reg=0.5, m_kappa=120.0, kappa_cap=80.0).fit(train_enc)
+    # 1) Validation Model — uses the EXACT same causal 120d HL offset architecture as Production
+    model = PolyUNegBinCornerModel(l2_reg=0.5, m_kappa=120.0, kappa_cap=80.0).fit(train_causal_df)
+    train_sum, train_lines, train_preds, _ = _evaluate_split(model, train_causal_df, "Train (50%)")
+    test_sum, test_lines, test_preds, test_raw = _evaluate_split(model, test_causal_df, "Holdout (20%)")
 
-    train_sum, train_lines, train_preds, _ = _evaluate_split(model, train_enc, "Train (50%)")
-    test_sum, test_lines, test_preds, test_raw = _evaluate_split(model, test_enc, "Holdout (20%)")
+    # Frozen 30% Pre-Train encoder kept strictly as transparency/reference benchmark
+    pretrain_encoder = LeagueTargetEncoder(m_mean=50.0, m_shape=100.0, kappa_cap=80.0).fit(pretrain_df)
+    val_anchor_end = feat_df.iloc[i_trn - 1]["Date"]
+    val_anchor_df = feat_df[
+        (feat_df["Date"] <= val_anchor_end)
+        & (feat_df["Date"] >= (val_anchor_end - pd.Timedelta(days=730)))
+    ]
+    if len(val_anchor_df) < 500:
+        val_anchor_df = pretrain_df
+    encoder = LeagueTargetEncoder(m_mean=50.0, m_shape=100.0, kappa_cap=80.0).fit(
+        val_anchor_df, half_life_days=prod_hl_days, ref_date=val_anchor_end
+    )
+
+    frozen_ref_train = pretrain_encoder.transform(feat_df.iloc[i_pre:i_trn])
+    frozen_ref_test = pretrain_encoder.transform(feat_df.iloc[i_trn:])
+    frozen_ref_model = PolyUNegBinCornerModel(l2_reg=0.5, m_kappa=120.0, kappa_cap=80.0).fit(frozen_ref_train)
+    frozen_ho_sum, _, _, _ = _evaluate_split(frozen_ref_model, frozen_ref_test, "Holdout Ref (Frozen 30%)")
 
     mae_model = test_raw["mae_model"]
     mae_base = test_raw["mae_baseline"]
@@ -1567,7 +1619,7 @@ def train_polyu_bundle(_raw_df: pd.DataFrame, n_rows: int, max_date_str: str) ->
         "O9.5 AUC": round(_roc_auc_score(comb_y95, comb_p95), 4),
     }
 
-    split_summary = pd.DataFrame([train_sum, test_sum, comb_sum])
+    split_summary = pd.DataFrame([train_sum, test_sum, frozen_ho_sum, comb_sum])
     multiline_summary = pd.DataFrame(train_lines + test_lines)
 
     # Compute league_quality strictly on Train (50%) to avoid Holdout selection bias
@@ -1579,14 +1631,10 @@ def train_polyu_bundle(_raw_df: pd.DataFrame, n_rows: int, max_date_str: str) ->
     calibration_95 = _build_calibration_table(test_preds)
     calibration_combined_95 = _build_calibration_table(eval_predictions)
     corner_level_stats, corner_level_train, corner_level_holdout, corner_level_combined = (
-        _build_corner_level_stats(eval_predictions)
+        _build_corner_level_stats(eval_predictions, vig_margin=0.05)
     )
 
     # 2) Live Production Model (Causal 120d-HL Decayed Rolling Encoding -> Latest Match)
-    prod_hl_days = 120.0
-    causal_df = _compute_causal_league_encoding(
-        feat_df, m_mean=50.0, m_shape=100.0, rolling_days=730, half_life_days=prod_hl_days
-    )
     i_prod_start = min(max(int(n * 0.15), 250), i_pre)
     prod_train_df = causal_df.iloc[i_prod_start:]
     prod_model = PolyUNegBinCornerModel(l2_reg=0.5, m_kappa=120.0, kappa_cap=80.0).fit(prod_train_df)
@@ -1613,8 +1661,8 @@ def train_polyu_bundle(_raw_df: pd.DataFrame, n_rows: int, max_date_str: str) ->
         yc = grp["total_corners"].to_numpy(dtype=float)
         mu_k = float(yc.mean())
         vmr_k = float(yc.var(ddof=1) / mu_k) if mu_k > 0 else np.nan
-        enc_mu_val = float(np.exp(encoder.mean_map_.get(lg, encoder.global_log_mean_)))
-        enc_kap_val = float(np.exp(encoder.shape_map_.get(lg, encoder.global_log_kappa_)))
+        enc_mu_val = float(np.exp(pretrain_encoder.mean_map_.get(lg, pretrain_encoder.global_log_mean_)))
+        enc_kap_val = float(np.exp(pretrain_encoder.shape_map_.get(lg, pretrain_encoder.global_log_kappa_)))
         flat_mu_val = float(np.exp(flat550_encoder.mean_map_.get(lg, flat550_encoder.global_log_mean_)))
         flat_kap_val = float(np.exp(flat550_encoder.shape_map_.get(lg, flat550_encoder.global_log_kappa_)))
         prod_mu_val = float(np.exp(prod_encoder.mean_map_.get(lg, prod_encoder.global_log_mean_)))
@@ -1727,8 +1775,8 @@ def train_polyu_bundle(_raw_df: pd.DataFrame, n_rows: int, max_date_str: str) ->
         "metrics": {
             "total_matches": n,
             "pre_n": len(pretrain_df),
-            "train_n": len(train_df),
-            "test_n": len(test_df),
+            "train_n": len(train_causal_df),
+            "test_n": len(test_causal_df),
             "mae_model": mae_model,
             "mae_baseline": mae_base,
             "brier_95": brier_95,
@@ -1737,10 +1785,10 @@ def train_polyu_bundle(_raw_df: pd.DataFrame, n_rows: int, max_date_str: str) ->
             "date_max": feat_df["Date"].max().strftime("%Y-%m-%d"),
             "pre_date_min": pretrain_df["Date"].min().strftime("%Y-%m-%d"),
             "pre_date_max": pretrain_df["Date"].max().strftime("%Y-%m-%d"),
-            "train_date_min": train_df["Date"].min().strftime("%Y-%m-%d"),
-            "train_date_max": train_df["Date"].max().strftime("%Y-%m-%d"),
-            "test_date_min": test_df["Date"].min().strftime("%Y-%m-%d"),
-            "test_date_max": test_df["Date"].max().strftime("%Y-%m-%d"),
+            "train_date_min": train_causal_df["Date"].min().strftime("%Y-%m-%d"),
+            "train_date_max": train_causal_df["Date"].max().strftime("%Y-%m-%d"),
+            "test_date_min": test_causal_df["Date"].min().strftime("%Y-%m-%d"),
+            "test_date_max": test_causal_df["Date"].max().strftime("%Y-%m-%d"),
         },
         "updated_at": now_hkt().strftime("%Y-%m-%d %H:%M HKT"),
     }
