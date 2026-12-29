@@ -1,7 +1,9 @@
 import math
-import requests
-import pandas as pd
+import os
+
 import numpy as np
+import pandas as pd
+import requests
 import streamlit as st
 
 TABLE_NAME = "corner_bets"
@@ -54,13 +56,19 @@ BET_COLUMNS = [
 
 
 def _get_supabase_creds():
+    url = ""
+    key = ""
     try:
         url = str(st.secrets.get("SUPABASE_URL", "")).strip().rstrip("/")
         key = str(st.secrets.get("SUPABASE_KEY", "")).strip()
-        if url and key and "your_project_ref" not in url.lower():
-            return url, key
     except Exception:
         pass
+    if not url:
+        url = str(os.environ.get("SUPABASE_URL", "")).strip().rstrip("/")
+    if not key:
+        key = str(os.environ.get("SUPABASE_KEY", "")).strip()
+    if url and key and "your_project_ref" not in url.lower():
+        return url, key
     return None, None
 
 
