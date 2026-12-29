@@ -788,13 +788,91 @@ def get_team_venue_stats(team_stats, league_defaults, league, team, side="H"):
     return fb["away_for"], fb["away_ag"], False, canonical
 
 
+CORNER_STAT_LINES = (7.5, 8.5, 9.5, 10.5, 11.5, 12.5)
+
+
+def _roc_auc_score(y_true, y_score) -> float:
+    """Rank-based ROC-AUC without external sklearn dependency."""
+    y_true = np.asarray(y_true, dtype=float)
+    y_score = np.asarray(y_score, dtype=float)
+    pos = y_score[y_true == 1]
+    neg = y_score[y_true == 0]
+    if len(pos) == 0 or len(neg) == 0:
+        return np.nan
+    ranks = pd.Series(y_score).rank(method="average").to_numpy()
+    u_stat = ranks[y_true == 1].sum() - len(pos) * (len(pos) + 1) / 2.0
+    return float(u_stat / (len(pos) * len(neg)))
+
+
+def _fmt_wn(wins: int, total: int) -> str:
+    if total <= 0:
+        return "0/0 (—)"
+    return f"{wins}/{total} ({wins / total * 100.0:.1f}%)"
+
+
+def _compute_causal_league_encoding(
+    feat_df: pd.DataFrame,
+    m_mean: float = 50.0,
+    m_shape: float = 100.0,
+    rolling_days: int = 730,
+) -> pd.DataFrame:
+    """
+    Leak-free causal monthly league target encoding for the Production (100%) model.
+    Every match in month M is encoded strictly from prior matches (< month_start),
+    using a rolling 2-season window (rolling_days) once enough history exists.
+    """
+    work = feat_df.sort_values("Date").reset_index(drop=True).copy()
+    months = work["Date"].dt.to_period("M")
+    enc_mean = np.full(len(work), np.nan, dtype=float)
+    enc_shape = np.full(len(work), np.nan, dtype=float)
+
+    fallback_mean = float(np.log(max(work["total_corners"].iloc[: min(100, len(work))].mean(), 1e-3)))
+    fallback_shape = float(np.log(50.0))
+
+    for period in months.unique():
+        mask_m = (months == period).to_numpy()
+        month_start = period.to_timestamp()
+        cutoff_start = month_start - pd.Timedelta(days=rolling_days)
+
+        prior = work[work["Date"] < month_start]
+        if len(prior) < 30:
+            enc_mean[mask_m] = fallback_mean
+            enc_shape[mask_m] = fallback_shape
+            continue
+
+        recent_prior = prior[prior["Date"] >= cutoff_start]
+        src = recent_prior if len(recent_prior) >= 200 else prior
+
+        y_all = src["total_corners"].to_numpy(dtype=float)
+        g_mean = float(np.log(max(y_all.mean(), 1e-3)))
+        g_shape = float(np.log(mle_nb_kappa(y_all)))
+
+        mean_map = {}
+        shape_map = {}
+        for lg, grp in src.groupby("league"):
+            yk = grp["total_corners"].to_numpy(dtype=float)
+            nk = len(yk)
+            lm = float(np.log(max(yk.mean(), 1e-3)))
+            lk = float(np.log(mle_nb_kappa(yk)))
+            mean_map[lg] = (nk * lm + m_mean * g_mean) / (nk + m_mean)
+            shape_map[lg] = (nk * lk + m_shape * g_shape) / (nk + m_shape)
+
+        lg_slice = work.loc[mask_m, "league"]
+        enc_mean[mask_m] = lg_slice.map(mean_map).fillna(g_mean).to_numpy(dtype=float)
+        enc_shape[mask_m] = lg_slice.map(shape_map).fillna(g_shape).to_numpy(dtype=float)
+
+    work["enc_league_mean"] = enc_mean
+    work["enc_league_shape"] = enc_shape
+    return work
+
+
 def _evaluate_split(
     model: PolyUNegBinCornerModel,
     enc_df: pd.DataFrame,
     split_name: str,
     lines=(8.5, 9.5, 10.5, 11.5),
 ):
-    """Score a Train or Holdout split across MAE, Bias, RMSE, and multi-line Brier/LogLoss."""
+    """Score a Train or Holdout split across MAE, Bias, RMSE, AUC, and multi-line Brier/LogLoss."""
     lam, kap, _ = model.predict_params(enc_df)
     y = enc_df["total_corners"].to_numpy(dtype=float)
     base_mu = np.exp(enc_df["enc_league_mean"].to_numpy(dtype=float))
@@ -818,25 +896,41 @@ def _evaluate_split(
         "error": np.round(err, 3),
     })
 
+    # Vectorized NB Over probabilities across all tracked corner levels (7.5 to 12.5)
+    p_scipy = kap / (lam + kap)
+    all_probs = {}
+    for ln in CORNER_STAT_LINES:
+        c_floor = int(np.floor(ln))
+        p_ov = np.clip(1.0 - nbinom.cdf(c_floor, kap, p_scipy), 1e-6, 1.0 - 1e-6)
+        all_probs[ln] = p_ov
+        pred_df[f"p_over_{str(ln).replace('.', '_')}"] = np.round(p_ov, 4)
+
     line_rows = []
     brier_95 = np.nan
     logloss_95 = np.nan
+    auc_95 = np.nan
     for ln in lines:
         y_over = (y > ln).astype(float)
-        p_over = np.clip(np.array([model.prob_ou(l, k, ln)[0] for l, k in zip(lam, kap)]), 1e-6, 1.0 - 1e-6)
+        p_over = all_probs[ln]
+        rate = float(y_over.mean())
         brier = float(np.mean((y_over - p_over) ** 2))
+        brier_naive = rate * (1.0 - rate)
         ll = float(-np.mean(y_over * np.log(p_over) + (1.0 - y_over) * np.log(1.0 - p_over)))
-        col_key = f"p_over_{str(ln).replace('.', '_')}"
-        pred_df[col_key] = np.round(p_over, 4)
+        ll_naive = float(-(rate * np.log(max(rate, 1e-6)) + (1.0 - rate) * np.log(max(1.0 - rate, 1e-6))))
+        auc_v = _roc_auc_score(y_over, p_over)
         if abs(ln - 9.5) < 1e-6:
-            brier_95, logloss_95 = brier, ll
+            brier_95, logloss_95, auc_95 = brier, ll, auc_v
         line_rows.append({
             "Split": split_name,
             "Line": ln,
-            "Actual Over %": round(float(y_over.mean()) * 100.0, 1),
+            "Actual Over %": round(rate * 100.0, 1),
             "Avg Pred Over %": round(float(p_over.mean()) * 100.0, 1),
+            "Gap %": round((rate - float(p_over.mean())) * 100.0, 1),
             "Brier Score": round(brier, 4),
+            "Naive Brier": round(brier_naive, 4),
             "Log Loss": round(ll, 4),
+            "Naive Log Loss": round(ll_naive, 4),
+            "ROC-AUC": round(auc_v, 4) if pd.notna(auc_v) else np.nan,
         })
 
     summary = {
@@ -851,19 +945,272 @@ def _evaluate_split(
         "RMSE": round(rmse, 3),
         "O9.5 Brier": round(brier_95, 4),
         "O9.5 Log Loss": round(logloss_95, 4),
+        "O9.5 AUC": round(auc_95, 4) if pd.notna(auc_95) else np.nan,
     }
     raw_metrics = {
         "mae_model": mae,
         "mae_baseline": base_mae,
         "brier_95": brier_95,
         "logloss_95": logloss_95,
+        "auc_95": auc_95,
     }
     return summary, line_rows, pred_df, raw_metrics
 
 
+def _compute_league_quality(eval_predictions: pd.DataFrame) -> dict:
+    """Classify each league's historical signal tier from Train+Holdout predictions."""
+    league_quality = {}
+    for lg, grp in eval_predictions.groupby("league"):
+        y = grp["actual_corners"].to_numpy(dtype=float)
+        lam = grp["pred_lambda"].to_numpy(dtype=float)
+        p95 = np.clip(grp["p_over_9_5"].to_numpy(dtype=float), 1e-6, 1.0 - 1e-6)
+        y95 = (y > 9.5).astype(float)
+        corr = float(np.corrcoef(lam, y)[0, 1]) if (len(y) > 2 and np.std(lam) > 0 and np.std(y) > 0) else 0.0
+        auc95 = _roc_auc_score(y95, p95)
+        rate95 = float(y95.mean())
+        ll_mod = float(-np.mean(y95 * np.log(p95) + (1.0 - y95) * np.log(1.0 - p95)))
+        ll_naive = float(-(rate95 * np.log(max(rate95, 1e-6)) + (1.0 - rate95) * np.log(max(1.0 - rate95, 1e-6))))
+        ll_gain = ll_naive - ll_mod
+        gap95_pct = (rate95 - float(p95.mean())) * 100.0
+
+        if corr < 0.05 or (pd.notna(auc95) and auc95 < 0.525):
+            tier, badge = "red", "🔴 Low-Signal"
+        elif abs(gap95_pct) >= 3.0 or ll_gain < 0.0:
+            tier, badge = "amber", "🟡 Watch Bias"
+        else:
+            tier, badge = "green", "🟢 Strong"
+
+        league_quality[lg] = {
+            "tier": tier,
+            "badge": badge,
+            "corr": round(corr, 3),
+            "auc95": round(auc95, 4) if pd.notna(auc95) else np.nan,
+            "ll_gain95": round(ll_gain, 4),
+            "gap95_pct": round(gap95_pct, 1),
+        }
+    return league_quality
+
+
+def _build_league_eval_table(sub_df: pd.DataFrame, league_quality: dict) -> pd.DataFrame:
+    rows = []
+    for lg, grp in sub_df.groupby("league"):
+        y_g = grp["actual_corners"].to_numpy(dtype=float)
+        lam_g = grp["pred_lambda"].to_numpy(dtype=float)
+        base_g = grp["base_league_mu"].to_numpy(dtype=float)
+        p95_g = np.clip(grp["p_over_9_5"].to_numpy(dtype=float), 1e-6, 1.0 - 1e-6)
+        y95_g = (y_g > 9.5).astype(float)
+        corr = float(np.corrcoef(lam_g, y_g)[0, 1]) if (len(y_g) > 2 and np.std(lam_g) > 0 and np.std(y_g) > 0) else np.nan
+        auc95 = _roc_auc_score(y95_g, p95_g)
+        rows.append({
+            "League": lg,
+            "Signal Tier": league_quality.get(lg, {}).get("badge", "—"),
+            "Matches": len(grp),
+            "Actual Avg": round(float(y_g.mean()), 2),
+            "Pred Avg": round(float(lam_g.mean()), 2),
+            "Mean Bias": round(float(np.mean(lam_g - y_g)), 3),
+            "Model MAE": round(float(np.mean(np.abs(lam_g - y_g))), 3),
+            "Base MAE": round(float(np.mean(np.abs(base_g - y_g))), 3),
+            "O9.5 Log Loss": round(float(-np.mean(y95_g * np.log(p95_g) + (1.0 - y95_g) * np.log(1.0 - p95_g))), 4),
+            "Corr (r)": round(corr, 3) if pd.notna(corr) else np.nan,
+            "O9.5 AUC": round(auc95, 4) if pd.notna(auc95) else np.nan,
+        })
+    return pd.DataFrame(rows).sort_values("O9.5 Log Loss").reset_index(drop=True)
+
+
+def _build_calibration_table(sub_df: pd.DataFrame) -> pd.DataFrame:
+    cal_df = sub_df.copy()
+    cal_df["hit_95"] = (cal_df["actual_corners"] > 9.5).astype(float)
+    bins = [0.0, 0.35, 0.45, 0.55, 0.65, 1.0]
+    labels = ["< 35%", "35% – 45%", "45% – 55%", "55% – 65%", "65%+"]
+    cal_df["Prob Bin"] = pd.cut(cal_df["p_over_9_5"], bins=bins, labels=labels, include_lowest=True)
+    cal_rows = []
+    for b_lbl, grp in cal_df.groupby("Prob Bin", observed=False):
+        if grp.empty:
+            continue
+        avg_p = float(grp["p_over_9_5"].mean()) * 100.0
+        hit_r = float(grp["hit_95"].mean()) * 100.0
+        cal_rows.append({
+            "Pred O9.5 Bin": str(b_lbl),
+            "Matches": len(grp),
+            "Avg Pred %": round(avg_p, 1),
+            "Actual Hit %": round(hit_r, 1),
+            "Gap (Actual - Pred)": round(hit_r - avg_p, 1),
+        })
+    return pd.DataFrame(cal_rows)
+
+
+def _build_corner_level_stats(eval_predictions: pd.DataFrame):
+    """
+    Build per-league Big (Over / b) and Small (Under / s) win rates across corner lines (7.5–12.5)
+    for both Holdout (20%) and Combined (70%) slices.
+    """
+    corner_level_stats = {"holdout": {}, "combined": {}}
+    corner_level_rows = {"holdout": [], "combined": []}
+
+    for sp_key, sub in [
+        ("holdout", eval_predictions[eval_predictions["split"] == "Holdout (20%)"]),
+        ("combined", eval_predictions),
+    ]:
+        for lg, grp in sub.groupby("league"):
+            corner_level_stats[sp_key][lg] = {}
+            y = grp["actual_corners"].to_numpy(dtype=float)
+            n_tot = len(y)
+            for ln in CORNER_STAT_LINES:
+                col = f"p_over_{str(ln).replace('.', '_')}"
+                p_o = grp[col].to_numpy(dtype=float)
+                p_u = 1.0 - p_o
+                y_o = y > ln
+                y_u = y < ln
+
+                ov_raw_w = int(y_o.sum())
+                un_raw_w = int(y_u.sum())
+
+                ov_dir_m = p_o >= 0.50
+                un_dir_m = p_u > 0.50
+                ov_dir_n, ov_dir_w = int(ov_dir_m.sum()), int((y_o & ov_dir_m).sum())
+                un_dir_n, un_dir_w = int(un_dir_m.sum()), int((y_u & un_dir_m).sum())
+
+                ov_hc_m = p_o >= 0.55
+                un_hc_m = p_u >= 0.55
+                ov_hc_n, ov_hc_w = int(ov_hc_m.sum()), int((y_o & ov_hc_m).sum())
+                un_hc_n, un_hc_w = int(un_hc_m.sum()), int((y_u & un_hc_m).sum())
+
+                def _pack(rw, rn, dw, dn, hw, hn):
+                    return {
+                        "raw_w": rw, "raw_n": rn,
+                        "raw_pct": (rw / rn * 100.0) if rn else np.nan,
+                        "raw_be": (rn / rw) if rw else np.nan,
+                        "dir_w": dw, "dir_n": dn,
+                        "dir_pct": (dw / dn * 100.0) if dn else np.nan,
+                        "dir_be": (dn / dw) if dw else np.nan,
+                        "hc_w": hw, "hc_n": hn,
+                        "hc_pct": (hw / hn * 100.0) if hn else np.nan,
+                        "hc_be": (hn / hw) if hw else np.nan,
+                    }
+
+                corner_level_stats[sp_key][lg][ln] = {
+                    "Over": _pack(ov_raw_w, n_tot, ov_dir_w, ov_dir_n, ov_hc_w, ov_hc_n),
+                    "Under": _pack(un_raw_w, n_tot, un_dir_w, un_dir_n, un_hc_w, un_hc_n),
+                }
+
+                corner_level_rows[sp_key].append({
+                    "League": lg,
+                    "Line": ln,
+                    "Big Raw (b)": _fmt_wn(ov_raw_w, n_tot),
+                    "Big BE": round(n_tot / ov_raw_w, 2) if ov_raw_w else np.nan,
+                    "Small Raw (s)": _fmt_wn(un_raw_w, n_tot),
+                    "Small BE": round(n_tot / un_raw_w, 2) if un_raw_w else np.nan,
+                    "Model Big (P≥50%)": _fmt_wn(ov_dir_w, ov_dir_n),
+                    "Model Small (P<50%)": _fmt_wn(un_dir_w, un_dir_n),
+                    "High-Conv Big (P≥55%)": _fmt_wn(ov_hc_w, ov_hc_n),
+                    "High-Conv Small (P≥55%)": _fmt_wn(un_hc_w, un_hc_n),
+                })
+
+    return (
+        corner_level_stats,
+        pd.DataFrame(corner_level_rows["holdout"]),
+        pd.DataFrame(corner_level_rows["combined"]),
+    )
+
+
+def evaluate_holdout_play_worth(
+    bundle: dict,
+    league: str,
+    line: float,
+    side: str,
+    model_prob: float,
+    min_n: int = 15,
+) -> dict:
+    """
+    Look up Holdout (20%) & Combined (70%) win-rate stats for a given (league, line, side)
+    and return a color-tier badge + formatted '9.5b -> W/N (xx.x%)' summary for Tab 1 & Tab 2.
+    """
+    suffix = "b" if str(side).lower().startswith("o") else "s"
+    side_key = "Over" if suffix == "b" else "Under"
+    nearest_line = min(CORNER_STAT_LINES, key=lambda x: abs(x - float(line)))
+    exact_match = abs(nearest_line - float(line)) < 1e-6
+    short_code = f"{float(line):.1f}{suffix}"
+    ref_code = short_code if exact_match else f"~{nearest_line:.1f}{suffix}"
+
+    ho_map = bundle.get("corner_level_stats", {}).get("holdout", {}).get(league, {})
+    cb_map = bundle.get("corner_level_stats", {}).get("combined", {}).get(league, {})
+    lg_q = bundle.get("league_quality", {}).get(league, {"tier": "amber", "badge": "🟡 Standard"})
+
+    ho_rec = ho_map.get(nearest_line, {}).get(side_key)
+    cb_rec = cb_map.get(nearest_line, {}).get(side_key)
+
+    if not ho_rec:
+        return {
+            "short_code": short_code,
+            "tier": "amber",
+            "tag": "🟡 No HO Ref",
+            "worth_cell": f"{short_code} → N/A",
+            "worth_short": f"{short_code} N/A",
+            "model_wn": "—",
+            "raw_wn": "—",
+            "combined_wn": "—",
+            "be_odds": np.nan,
+            "basis": "None",
+        }
+
+    # Choose the strongest sample-backed Holdout win rate for this play
+    if model_prob >= 0.55 and ho_rec["hc_n"] >= min_n:
+        w, n, pct, be = ho_rec["hc_w"], ho_rec["hc_n"], ho_rec["hc_pct"], ho_rec["hc_be"]
+        basis = "HO P≥55%"
+        cb_w, cb_n = (cb_rec["hc_w"], cb_rec["hc_n"]) if cb_rec else (0, 0)
+    elif ho_rec["dir_n"] >= min_n:
+        w, n, pct, be = ho_rec["dir_w"], ho_rec["dir_n"], ho_rec["dir_pct"], ho_rec["dir_be"]
+        basis = "HO Dir"
+        cb_w, cb_n = (cb_rec["dir_w"], cb_rec["dir_n"]) if cb_rec else (0, 0)
+    else:
+        w, n, pct, be = ho_rec["raw_w"], ho_rec["raw_n"], ho_rec["raw_pct"], ho_rec["raw_be"]
+        basis = "HO Raw"
+        cb_w, cb_n = (cb_rec["raw_w"], cb_rec["raw_n"]) if cb_rec else (0, 0)
+
+    raw_wn = _fmt_wn(ho_rec["raw_w"], ho_rec["raw_n"])
+    model_wn = _fmt_wn(w, n)
+    combined_wn = _fmt_wn(cb_w, cb_n) if cb_n > 0 else "—"
+
+    # Color tier decision (guards against low-signal leagues & negative-calibration traps)
+    lift_vs_raw = (pct - ho_rec["raw_pct"]) if (pd.notna(pct) and pd.notna(ho_rec["raw_pct"])) else 0.0
+    if lg_q.get("tier") == "red":
+        tier, tag = "red", "🔴 Caution (L1)"
+    elif basis != "HO Raw" and n >= 20 and pct >= 60.0 and (lift_vs_raw >= 1.0 or pct >= model_prob * 100.0):
+        tier, tag = "green", "🟢 Top Edge"
+    elif basis != "HO Raw" and n >= min_n and pct >= 55.0:
+        tier, tag = "green", "🟢 Good Edge"
+    elif basis != "HO Raw" and n >= 20 and pct < 50.0:
+        tier, tag = "amber", "🟡 Bias Watch"
+    else:
+        tier, tag = "amber", "🟡 Standard"
+
+    worth_short = f"{ref_code} → {model_wn}"
+    if basis != "HO Raw" and model_wn != raw_wn:
+        worth_cell = f"{ref_code} → {model_wn} ({basis}) | Lg {raw_wn}"
+    else:
+        worth_cell = f"{ref_code} → {raw_wn} (Lg HO)"
+
+    return {
+        "short_code": short_code,
+        "tier": tier,
+        "tag": tag,
+        "worth_cell": worth_cell,
+        "worth_short": worth_short,
+        "model_wn": model_wn,
+        "raw_wn": raw_wn,
+        "combined_wn": combined_wn,
+        "be_odds": round(float(be), 2) if pd.notna(be) else np.nan,
+        "basis": basis,
+    }
+
+
 @st.cache_resource(show_spinner=False)
 def train_polyu_bundle(_raw_df: pd.DataFrame, n_rows: int, max_date_str: str) -> dict:
-    """Train leak-free PolyU Negative Binomial + Shape model across Big Five leagues."""
+    """
+    Train dual PolyU Negative Binomial + Shape models across Big Five leagues:
+      1) Validation Model (strict 30% Pre-Train / 50% Train / 20% Holdout) for Tab 4 & Holdout Edge tags.
+      2) Production Model (causal rolling league encoding + latest matches up to today) for live betting.
+    """
     df = _raw_df.sort_values("Date").reset_index(drop=True).copy()
 
     tgs, sups = [], []
@@ -888,13 +1235,13 @@ def train_polyu_bundle(_raw_df: pd.DataFrame, n_rows: int, max_date_str: str) ->
     train_df = feat_df.iloc[i_pre:i_trn]
     test_df = feat_df.iloc[i_trn:]
 
+    # 1) Strict Validation Model (30% / 50% / 20%)
     encoder = LeagueTargetEncoder(m_mean=50.0, m_shape=100.0).fit(pretrain_df)
     train_enc = encoder.transform(train_df)
     test_enc = encoder.transform(test_df)
-
     model = PolyUNegBinCornerModel(l2_reg=1e-2).fit(train_enc)
 
-    # Evaluate both Train (50%) and Holdout (20%) splits
+    # Evaluate Train (50%) and Holdout (20%) splits
     train_sum, train_lines, train_preds, _ = _evaluate_split(model, train_enc, "Train (50%)")
     test_sum, test_lines, test_preds, test_raw = _evaluate_split(model, test_enc, "Holdout (20%)")
 
@@ -903,76 +1250,97 @@ def train_polyu_bundle(_raw_df: pd.DataFrame, n_rows: int, max_date_str: str) ->
     brier_95 = test_raw["brier_95"]
     logloss_95 = test_raw["logloss_95"]
 
-    split_summary = pd.DataFrame([train_sum, test_sum])
-    multiline_summary = pd.DataFrame(train_lines + test_lines)
     eval_predictions = pd.concat([train_preds, test_preds], ignore_index=True)
 
-    # League-by-league Holdout breakdown (bias, MAE, O9.5 Log Loss)
-    lg_ho_rows = []
-    for lg, grp in test_preds.groupby("league"):
-        y_g = grp["actual_corners"].to_numpy(dtype=float)
-        lam_g = grp["pred_lambda"].to_numpy(dtype=float)
-        base_g = grp["base_league_mu"].to_numpy(dtype=float)
-        p95_g = np.clip(grp["p_over_9_5"].to_numpy(dtype=float), 1e-6, 1.0 - 1e-6)
-        y95_g = (y_g > 9.5).astype(float)
-        lg_ho_rows.append({
-            "League": lg,
-            "Matches": len(grp),
-            "Actual Avg": round(float(y_g.mean()), 2),
-            "Pred Avg": round(float(lam_g.mean()), 2),
-            "Mean Bias": round(float(np.mean(lam_g - y_g)), 3),
-            "Model MAE": round(float(np.mean(np.abs(lam_g - y_g))), 3),
-            "Base MAE": round(float(np.mean(np.abs(base_g - y_g))), 3),
-            "O9.5 Log Loss": round(float(-np.mean(y95_g * np.log(p95_g) + (1.0 - y95_g) * np.log(1.0 - p95_g))), 4),
-        })
-    league_holdout_summary = pd.DataFrame(lg_ho_rows).sort_values("O9.5 Log Loss").reset_index(drop=True)
+    # Combined (70%) summary row
+    comb_y = eval_predictions["actual_corners"].to_numpy(dtype=float)
+    comb_lam = eval_predictions["pred_lambda"].to_numpy(dtype=float)
+    comb_base = eval_predictions["base_league_mu"].to_numpy(dtype=float)
+    comb_err = comb_lam - comb_y
+    comb_p95 = np.clip(eval_predictions["p_over_9_5"].to_numpy(dtype=float), 1e-6, 1.0 - 1e-6)
+    comb_y95 = (comb_y > 9.5).astype(float)
+    comb_sum = {
+        "Split": "Combined (70%)",
+        "Matches": len(comb_y),
+        "Date Range": f"{eval_predictions['date'].min()} → {eval_predictions['date'].max()}",
+        "Actual Avg": round(float(comb_y.mean()), 2),
+        "Pred Avg": round(float(comb_lam.mean()), 2),
+        "Mean Bias": round(float(comb_err.mean()), 3),
+        "Model MAE": round(float(np.abs(comb_err).mean()), 3),
+        "League-Mean MAE": round(float(np.abs(comb_base - comb_y).mean()), 3),
+        "RMSE": round(float(np.sqrt(np.mean(comb_err ** 2))), 3),
+        "O9.5 Brier": round(float(np.mean((comb_y95 - comb_p95) ** 2)), 4),
+        "O9.5 Log Loss": round(float(-np.mean(comb_y95 * np.log(comb_p95) + (1.0 - comb_y95) * np.log(1.0 - comb_p95))), 4),
+        "O9.5 AUC": round(_roc_auc_score(comb_y95, comb_p95), 4),
+    }
 
-    # Holdout Over 9.5 calibration buckets
-    cal_df = test_preds.copy()
-    cal_df["hit_95"] = (cal_df["actual_corners"] > 9.5).astype(float)
-    bins = [0.0, 0.35, 0.45, 0.55, 0.65, 1.0]
-    labels = ["< 35%", "35% – 45%", "45% – 55%", "55% – 65%", "65%+"]
-    cal_df["Prob Bin"] = pd.cut(cal_df["p_over_9_5"], bins=bins, labels=labels, include_lowest=True)
-    cal_rows = []
-    for b_lbl, grp in cal_df.groupby("Prob Bin", observed=False):
-        if grp.empty:
-            continue
-        avg_p = float(grp["p_over_9_5"].mean()) * 100.0
-        hit_r = float(grp["hit_95"].mean()) * 100.0
-        cal_rows.append({
-            "Pred O9.5 Bin": str(b_lbl),
-            "Matches": len(grp),
-            "Avg Pred %": round(avg_p, 1),
-            "Actual Hit %": round(hit_r, 1),
-            "Gap (Actual - Pred)": round(hit_r - avg_p, 1),
-        })
-    calibration_95 = pd.DataFrame(cal_rows)
+    split_summary = pd.DataFrame([train_sum, test_sum, comb_sum])
+    multiline_summary = pd.DataFrame(train_lines + test_lines)
 
+    league_quality = _compute_league_quality(eval_predictions)
+    league_holdout_summary = _build_league_eval_table(test_preds, league_quality)
+    league_combined_summary = _build_league_eval_table(eval_predictions, league_quality)
+    calibration_95 = _build_calibration_table(test_preds)
+    calibration_combined_95 = _build_calibration_table(eval_predictions)
+    corner_level_stats, corner_level_holdout, corner_level_combined = _build_corner_level_stats(eval_predictions)
+
+    # 2) Live Production Model (Causal Rolling Encoding -> Trained up to Latest Match)
+    causal_df = _compute_causal_league_encoding(feat_df, m_mean=50.0, m_shape=100.0, rolling_days=730)
+    i_prod_start = min(max(int(n * 0.15), 250), i_pre)
+    prod_train_df = causal_df.iloc[i_prod_start:]
+    prod_model = PolyUNegBinCornerModel(l2_reg=1e-2).fit(prod_train_df)
+
+    max_dt = feat_df["Date"].max()
+    recent_anchor_df = feat_df[feat_df["Date"] >= (max_dt - pd.Timedelta(days=550))]
+    if len(recent_anchor_df) < 500:
+        recent_anchor_df = feat_df.iloc[i_pre:]
+    prod_encoder = LeagueTargetEncoder(m_mean=50.0, m_shape=100.0).fit(recent_anchor_df)
+
+    # League summaries & Anchor Comparison (Pre-Train 30% vs Recent Production Anchor)
     lg_rows = []
+    anchor_rows = []
     league_info = {}
     for lg, grp in feat_df.groupby("league"):
         yc = grp["total_corners"].to_numpy(dtype=float)
         mu_k = float(yc.mean())
         vmr_k = float(yc.var(ddof=1) / mu_k) if mu_k > 0 else np.nan
-        enc_kap = float(np.exp(encoder.shape_map_.get(lg, encoder.global_log_kappa_)))
+        enc_mu_val = float(np.exp(encoder.mean_map_.get(lg, encoder.global_log_mean_)))
+        enc_kap_val = float(np.exp(encoder.shape_map_.get(lg, encoder.global_log_kappa_)))
+        prod_mu_val = float(np.exp(prod_encoder.mean_map_.get(lg, prod_encoder.global_log_mean_)))
+        prod_kap_val = float(np.exp(prod_encoder.shape_map_.get(lg, prod_encoder.global_log_kappa_)))
         latest_lg_dt = grp["Date"].max().strftime("%Y-%m-%d")
+
         league_info[lg] = {
             "matches": len(yc),
             "avg_corners": mu_k,
             "vmr": vmr_k,
-            "kappa": enc_kap,
+            "kappa": enc_kap_val,
+            "prod_mu": prod_mu_val,
+            "prod_kappa": prod_kap_val,
             "latest_date": latest_lg_dt,
+            "quality": league_quality.get(lg, {}),
         }
         lg_rows.append({
             "League": lg,
             "Matches": len(yc),
             "Avg Corners": round(mu_k, 2),
             "Var/Mean (VMR)": round(vmr_k, 3),
-            "Enc. Kappa": round(enc_kap, 1),
+            "Enc. Kappa (30%)": round(enc_kap_val, 1),
+            "Prod Anchor μ": round(prod_mu_val, 2),
+            "Prod Kappa": round(prod_kap_val, 1),
             "Latest Match": latest_lg_dt,
+        })
+        anchor_rows.append({
+            "League": lg,
+            "Pre-Train μ (30%)": round(enc_mu_val, 2),
+            "Prod Recent μ (550d)": round(prod_mu_val, 2),
+            "Anchor Shift": round(prod_mu_val - enc_mu_val, 2),
+            "Pre-Train κ": round(enc_kap_val, 1),
+            "Prod Recent κ": round(prod_kap_val, 1),
         })
 
     league_summary = pd.DataFrame(lg_rows).sort_values("Avg Corners", ascending=False).reset_index(drop=True)
+    anchor_comparison = pd.DataFrame(anchor_rows).sort_values("Prod Recent μ (550d)", ascending=False).reset_index(drop=True)
 
     # Season-by-season breakdown (Aug–Jul European football calendar)
     season_work = feat_df.copy()
@@ -1001,16 +1369,33 @@ def train_polyu_bundle(_raw_df: pd.DataFrame, n_rows: int, max_date_str: str) ->
     return {
         "model": model,
         "encoder": encoder,
+        "prod_model": prod_model,
+        "prod_encoder": prod_encoder,
+        "prod_meta": {
+            "train_n": len(prod_train_df),
+            "train_date_min": prod_train_df["Date"].min().strftime("%Y-%m-%d"),
+            "train_date_max": prod_train_df["Date"].max().strftime("%Y-%m-%d"),
+            "anchor_n": len(recent_anchor_df),
+            "anchor_date_min": recent_anchor_df["Date"].min().strftime("%Y-%m-%d"),
+            "anchor_date_max": recent_anchor_df["Date"].max().strftime("%Y-%m-%d"),
+        },
+        "anchor_comparison": anchor_comparison,
         "team_stats": team_stats,
         "league_defaults": league_defaults,
         "league_info": league_info,
+        "league_quality": league_quality,
         "league_summary": league_summary,
         "season_summary": season_summary,
         "season_pivot": season_pivot,
         "split_summary": split_summary,
         "multiline_summary": multiline_summary,
         "league_holdout_summary": league_holdout_summary,
+        "league_combined_summary": league_combined_summary,
         "calibration_95": calibration_95,
+        "calibration_combined_95": calibration_combined_95,
+        "corner_level_stats": corner_level_stats,
+        "corner_level_holdout": corner_level_holdout,
+        "corner_level_combined": corner_level_combined,
         "eval_predictions": eval_predictions,
         "metrics": {
             "total_matches": n,
