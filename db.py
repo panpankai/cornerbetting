@@ -424,17 +424,26 @@ def _sanitize_json(obj):
     return _clean_value(obj)
 
 
-def save_scan_snapshot(scanned_at_hkt: str, rows: list[dict], credits_remaining: int | None = None) -> tuple[bool, str]:
+def save_scan_snapshot(scanned_at_hkt: str, payload: dict | list, credits_remaining: int | None = None) -> tuple[bool, str]:
     """Upsert the latest daily scan snapshot so app.py can load it with 0 API calls."""
     url, key = _get_supabase_creds()
     if not url or not key:
         return False, "Missing Supabase credentials."
 
+    if isinstance(payload, dict):
+        fx_map = payload.get("fixtures_by_league") or {}
+        n_fx = sum(len(v) for v in fx_map.values() if isinstance(v, list))
+        n_lg = len(fx_map)
+        n_sc = len(payload.get("corner_scans") or [])
+        summary_txt = f"{n_fx} fixtures across {n_lg} league(s), {n_sc} corner scan(s)"
+    else:
+        summary_txt = f"{len(payload)} corner scan(s)"
+
     body = {
         "id": "latest",
         "scanned_at_hkt": str(scanned_at_hkt),
         "credits_remaining": int(credits_remaining) if credits_remaining is not None else None,
-        "payload": _sanitize_json(rows),
+        "payload": _sanitize_json(payload),
     }
     try:
         resp = requests.post(
@@ -445,7 +454,7 @@ def save_scan_snapshot(scanned_at_hkt: str, rows: list[dict], credits_remaining:
             timeout=15,
         )
         if resp.status_code in (200, 201):
-            return True, f"Saved daily scan snapshot ({len(rows)} fixtures) to Supabase."
+            return True, f"Saved daily scan snapshot ({summary_txt}) to Supabase."
         return False, f"Snapshot save failed ({resp.status_code}): {resp.text[:220]}"
     except Exception as e:
         return False, f"Snapshot save error: {e}"

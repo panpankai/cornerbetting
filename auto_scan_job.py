@@ -164,6 +164,7 @@ def main() -> int:
     league_quality = bundle["league_quality"]
 
     to_insert = []
+    fixtures_by_league = {}
     snapshot_rows = []
     event_calls_used = 0
     last_rem = None
@@ -190,6 +191,8 @@ def main() -> int:
         if meta.get("error"):
             print(f"[ERROR] {lg} fixtures: {meta['error']}")
             continue
+
+        fixtures_by_league[lg] = fixtures
 
         eligible = []
         skipped_logged = 0
@@ -252,7 +255,7 @@ def main() -> int:
                 "odds_o": fx.get("odds_o"),
                 "odds_u": fx.get("odds_u"),
                 "goal_line": fx.get("goal_line"),
-                "corner_lines": c_data.get("lines", []) if c_data else [],
+                "corner_lines": c_data.get("lines", {}) if c_data else {},
                 "best_play": None,
                 "decision": "NO_ODDS" if (c_meta.get("error") or not c_data) else "PASS",
             }
@@ -322,9 +325,21 @@ def main() -> int:
     else:
         print("[INSERT] No new +EV auto bets triggered.")
 
-    ok_snap, snap_msg = save_scan_snapshot(run_ts, snapshot_rows, credits_remaining=last_rem)
+    snapshot_payload = {
+        "fixtures_by_league": fixtures_by_league,
+        "corner_scans": snapshot_rows,
+    }
+    ok_snap, snap_msg = save_scan_snapshot(run_ts, snapshot_payload, credits_remaining=last_rem)
     print(f"[CACHE] {snap_msg} (ok={ok_snap})")
     print(f"[QUOTA] Event API calls used this run: {event_calls_used}/{max_event_calls} | Credits remaining: {last_rem}")
+    if not ok_snap:
+        print(
+            "[ERROR] Daily cache snapshot failed to save to Supabase! "
+            "Verify the `fixture_scan_cache` table exists (id TEXT PRIMARY KEY, scanned_at_hkt TEXT, "
+            "credits_remaining INT, payload JSONB) and RLS/key permissions allow upsert.",
+            file=sys.stderr,
+        )
+        return 1
     return 0
 
 

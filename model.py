@@ -1195,7 +1195,7 @@ def evaluate_holdout_play_worth(
 
     lift_vs_raw = (pct - ho_rec["raw_pct"]) if (pd.notna(pct) and pd.notna(ho_rec["raw_pct"])) else 0.0
     if lg_q.get("tier") == "red":
-        tier, tag = "red", "🔴 Caution (L1)"
+        tier, tag = "red", f"🔴 Caution ({league})"
     elif basis != "HO Raw" and n >= 20 and pct >= 60.0 and (lift_vs_raw >= 1.0 or pct >= model_prob * 100.0):
         tier, tag = "green", "🟢 Top Edge"
     elif basis != "HO Raw" and n >= min_n and pct >= 55.0:
