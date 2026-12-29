@@ -29,6 +29,7 @@ from model import (
     fetch_latest_results_fresh,
     fetch_upcoming_fixtures_and_odds,
     find_match_result_for_bet,
+    get_team_venue_shots,
     get_team_venue_stats,
     grade_bet_outcome,
     now_hkt,
@@ -281,7 +282,7 @@ model_mode = st.sidebar.radio(
     ["Production (100% Up-to-Date)", "Validation Split (30/50 Frozen)"],
     index=0,
     help=(
-        "Production trains through the latest match using causal 180d half-life decayed league anchors "
+        "Production trains through the latest match using causal 120d half-life decayed league anchors "
         "(recommended for live betting). Validation Split uses the frozen 30/50 split from Tab 4."
     ),
 )
@@ -351,6 +352,7 @@ lg_fb = league_defaults.get(selected_league, {"home_for": 5.4, "home_ag": 4.4, "
 rep_pred = model.predict_fixture(
     encoder, selected_league, 2.75, 0.50,
     lg_fb["home_for"], lg_fb["home_ag"], lg_fb["away_for"], lg_fb["away_ag"],
+    league_defaults=league_defaults,
 )
 active_pred_kappa = rep_pred["kappa"]
 enc_kappa_disp = lg_info.get("prod_kappa", 0.0) if use_prod_model else lg_info.get("kappa", 0.0)
@@ -581,7 +583,14 @@ with tab_slate:
             )
             h_for, h_ag, h_ok, _ = get_team_venue_stats(team_stats, league_defaults, selected_league, h_team, side="H")
             a_for, a_ag, a_ok, _ = get_team_venue_stats(team_stats, league_defaults, selected_league, a_team, side="A")
-            pred = model.predict_fixture(encoder, selected_league, tg, sup, h_for, h_ag, a_for, a_ag)
+            hs_for, hs_ag = get_team_venue_shots(team_stats, league_defaults, selected_league, h_team, side="H")
+            as_for, as_ag = get_team_venue_shots(team_stats, league_defaults, selected_league, a_team, side="A")
+            pred = model.predict_fixture(
+                encoder, selected_league, tg, sup, h_for, h_ag, a_for, a_ag,
+                home_shots_for=hs_for, home_shots_ag=hs_ag,
+                away_shots_for=as_for, away_shots_ag=as_ag,
+                league_defaults=league_defaults,
+            )
 
             _, _, _, f95_o, f95_u = model.fair_odds_for_line(pred["mu_total"], pred["kappa"], 9.5)
             _, _, _, f105_o, f105_u = model.fair_odds_for_line(pred["mu_total"], pred["kappa"], 10.5)
@@ -886,10 +895,10 @@ with tab_slate:
                 auto_min_prob = st.number_input(
                     "Min Model Prob (%)",
                     min_value=0.0,
-                    max_value=80.0,
-                    value=0.0,
+                    max_value=65.0,
+                    value=40.0,
                     step=5.0,
-                    help="Set to 55.0 to log only High-Conviction plays.",
+                    help="Default 40% (and |line - μ| ≤ 1.5, max 65%) to avoid tail-line Winner's Curse.",
                     key=f"auto_minp_{selected_league}",
                 )
             credit_per_match = len([r for r in corner_regions.split(",") if r.strip()])
@@ -965,7 +974,14 @@ with tab_slate:
                         )
                         h_for, h_ag, _, _ = get_team_venue_stats(team_stats, league_defaults, selected_league, h_team, side="H")
                         a_for, a_ag, _, _ = get_team_venue_stats(team_stats, league_defaults, selected_league, a_team, side="A")
-                        pred = model.predict_fixture(encoder, selected_league, tg, sup, h_for, h_ag, a_for, a_ag)
+                        hs_for, hs_ag = get_team_venue_shots(team_stats, league_defaults, selected_league, h_team, side="H")
+                        as_for, as_ag = get_team_venue_shots(team_stats, league_defaults, selected_league, a_team, side="A")
+                        pred = model.predict_fixture(
+                            encoder, selected_league, tg, sup, h_for, h_ag, a_for, a_ag,
+                            home_shots_for=hs_for, home_shots_ag=hs_ag,
+                            away_shots_for=as_for, away_shots_ag=as_ag,
+                            league_defaults=league_defaults,
+                        )
 
                         play = pick_best_corner_play(
                             pred["mu_total"],
@@ -1087,7 +1103,14 @@ with tab_calc:
                 odds_u25 = st.number_input("Goals Under", 1.05, 6.0, 1.95, 0.01)
 
             tg_val, sup_val = extract_tg_sup([odds_h, odds_d, odds_a], [odds_o25, odds_u25], goal_line=g_line)
-            pred = model.predict_fixture(encoder, selected_league, tg_val, sup_val, h_for, h_ag, a_for, a_ag)
+            hs_for, hs_ag = get_team_venue_shots(team_stats, league_defaults, selected_league, home_team, side="H")
+            as_for, as_ag = get_team_venue_shots(team_stats, league_defaults, selected_league, away_team, side="A")
+            pred = model.predict_fixture(
+                encoder, selected_league, tg_val, sup_val, h_for, h_ag, a_for, a_ag,
+                home_shots_for=hs_for, home_shots_ag=hs_ag,
+                away_shots_for=as_for, away_shots_ag=as_ag,
+                league_defaults=league_defaults,
+            )
 
             m1, m2, m3, m4, m5 = st.columns(5)
             m1.metric("Exp. Total Corners", f"{pred['mu_total']:.2f}", f"VMR {pred['vmr']:.3f}")
@@ -1812,17 +1835,17 @@ with tab_diag:
     )
 
     st.markdown("---")
-    st.markdown("**5. League Anchors: Pre-Train (30%) vs. Flat 550d vs. Decayed 180d HL (Active Production)**")
+    st.markdown("**5. League Anchors: Pre-Train (30%) vs. Flat 550d vs. Decayed 120d HL (Active Production Offset)**")
     render_copyable_table(
         bundle["anchor_comparison"],
         formatters={
             "Pre-Train μ (30%)": _num_fmt(2),
             "Flat 550d μ": _num_fmt(2),
-            "Decayed 180d HL μ": _num_fmt(2),
+            "Decayed 120d HL μ": _num_fmt(2),
             "Shift (Decayed - Pre)": _num_fmt(2, signed=True),
             "Pre-Train κ": _num_fmt(1),
             "Flat 550d κ": _num_fmt(1),
-            "Decayed 180d HL κ": _num_fmt(1),
+            "Prod Cond. κ": _num_fmt(1),
         },
     )
 
@@ -1866,15 +1889,13 @@ with tab_diag:
         },
     )
 
-    st.markdown("**Shape Equation Weights ($\\log \\kappa$): Validation (30/50) vs. Production (100%)**")
+    st.markdown("**Conditional Dispersion (κ̂) by League — 2-Stage Residual MLE (Capped at 80)**")
     render_copyable_table(
-        pd.DataFrame({
-            "Feature": ["intercept"] + val_model.shape_features,
-            "Val α (30/50)": np.round(val_model.alpha_, 4),
-            "Prod α (100%)": np.round(bundle["prod_model"].alpha_, 4),
-        }),
+        bundle["cond_kappa_summary"],
         formatters={
-            "Val α (30/50)": _num_fmt(4, signed=True),
-            "Prod α (100%)": _num_fmt(4, signed=True),
+            "Val Cond. κ (Train 50%)": _num_fmt(1),
+            "Prod Cond. κ (100%)": _num_fmt(1),
+            "Val VMR (at μ)": _num_fmt(3),
+            "Prod VMR (at μ)": _num_fmt(3),
         },
     )

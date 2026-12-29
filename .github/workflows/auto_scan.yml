@@ -40,7 +40,7 @@ jobs:
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
           ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
           MIN_EV_PCT: "3.0"
-          MIN_MODEL_PROB: "0.0"
+          MIN_MODEL_PROB: "0.40"
           FLAT_UNIT: "100.0"
           BANKROLL: "2000.0"
           SIZING_MODE: "EV Tiers"

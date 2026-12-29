@@ -23,6 +23,7 @@ from model import (
     fetch_latest_results_fresh,
     fetch_upcoming_fixtures_and_odds,
     find_match_result_for_bet,
+    get_team_venue_shots,
     get_team_venue_stats,
     now_hkt,
     pick_best_corner_play,
@@ -109,7 +110,7 @@ def main() -> int:
         return 1
 
     min_ev = _env_float("MIN_EV_PCT", 3.0)
-    min_prob = _env_float("MIN_MODEL_PROB", 0.0)
+    min_prob = _env_float("MIN_MODEL_PROB", 0.40)
     flat_unit = _env_float("FLAT_UNIT", 100.0)
     bankroll = _env_float("BANKROLL", 2000.0)
     sizing_mode = os.environ.get("SIZING_MODE", "EV Tiers").strip() or "EV Tiers"
@@ -236,7 +237,14 @@ def main() -> int:
             )
             h_for, h_ag, _, _ = get_team_venue_stats(team_stats, league_defaults, lg, h_team, side="H")
             a_for, a_ag, _, _ = get_team_venue_stats(team_stats, league_defaults, lg, a_team, side="A")
-            pred = model.predict_fixture(encoder, lg, tg, sup, h_for, h_ag, a_for, a_ag)
+            hs_for, hs_ag = get_team_venue_shots(team_stats, league_defaults, lg, h_team, side="H")
+            as_for, as_ag = get_team_venue_shots(team_stats, league_defaults, lg, a_team, side="A")
+            pred = model.predict_fixture(
+                encoder, lg, tg, sup, h_for, h_ag, a_for, a_ag,
+                home_shots_for=hs_for, home_shots_ag=hs_ag,
+                away_shots_for=as_for, away_shots_ag=as_ag,
+                league_defaults=league_defaults,
+            )
 
             base_snap = {
                 "match_key": mk,
