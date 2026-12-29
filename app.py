@@ -99,14 +99,25 @@ def _num_fmt(decimals: int = 2, prefix: str = "", suffix: str = "", signed: bool
     return _fn
 
 
-def render_copyable_table(df: pd.DataFrame, formatters: dict | None = None, row_style_fn=None):
+def render_copyable_table(
+    df: pd.DataFrame,
+    formatters: dict | None = None,
+    row_style_fn=None,
+    col_styles: dict | None = None,
+):
     """Render a plain DOM HTML table so Ctrl+A selects all headers and rows without canvas clicking."""
     if df is None or df.empty:
         st.markdown('<div class="copy-table-empty">No rows to display.</div>', unsafe_allow_html=True)
         return
     formatters = formatters or {}
+    col_styles = col_styles or {}
     cols = list(df.columns)
-    thead_cells = "".join(f"<th>{html.escape(str(c))}</th>" for c in cols)
+    thead_cells = "".join(
+        f'<th style="{html.escape(col_styles[c], quote=True)}">{html.escape(str(c))}</th>'
+        if c in col_styles
+        else f"<th>{html.escape(str(c))}</th>"
+        for c in cols
+    )
     body_rows = []
     for _, row in df.iterrows():
         rstyle = row_style_fn(row) if row_style_fn else ""
@@ -115,7 +126,8 @@ def render_copyable_table(df: pd.DataFrame, formatters: dict | None = None, row_
         for c in cols:
             v = row[c]
             txt = str(formatters[c](v)) if c in formatters else _fmt_cell_default(v)
-            tds.append(f"<td>{html.escape(txt)}</td>")
+            td_attr = f' style="{html.escape(col_styles[c], quote=True)}"' if c in col_styles else ""
+            tds.append(f"<td{td_attr}>{html.escape(txt)}</td>")
         body_rows.append(f"<tr{tr_attr}>{''.join(tds)}</tr>")
     html_out = (
         f'<div class="copy-table-wrap">'
@@ -1431,6 +1443,13 @@ def _render_ledger_section(df_sub: pd.DataFrame, key_prefix: str, empty_msg: str
                 "conf_stake": _num_fmt(2, prefix="$"),
                 "flat_pnl": _num_fmt(2, prefix="$", signed=True),
                 "conf_pnl": _num_fmt(2, prefix="$", signed=True),
+            },
+            col_styles={
+                "match_date": "white-space:nowrap;",
+                "home_team": "white-space:nowrap;",
+                "away_team": "white-space:nowrap;",
+                "confidence_tier": "white-space:nowrap;",
+                "notes": "min-width:340px;white-space:normal;",
             },
         )
         st.download_button(
