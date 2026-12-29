@@ -1800,7 +1800,8 @@ with tab_diag:
         f"(vs. `Holdout Ref (Frozen 30%)` baseline). "
         f"**Live Production Engine:** causal **{prod_meta['anchor_mode']}** trained on {prod_meta['train_n']:,} matches "
         f"({prod_meta['train_date_min']} → {prod_meta['train_date_max']}). "
-        "Signal Tiers (strict Train 50%): `🟢 Strong` (AUC≥0.58 & r≥0.14 & |gap|<3%) · `🟡 Watch / Weak` · `🔴 Low-Signal` (AUC<0.55 or r<0.08)."
+        "Live Tier (70% Hist) drives auto-scanning (`🟢 Strong`: AUC≥0.58 & r≥0.14 & |gap|<3% · `🟡 Watch / Weak` · `🔴 Low-Signal`: AUC<0.55 or r<0.08); "
+        "`Train-50% Tier` is shown alongside for zero-peeking filter auditing."
     )
 
     st.markdown("**1. Train (50%) vs. Holdout (20%) vs. Combined (70%) Summary**")

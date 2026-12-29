@@ -1270,15 +1270,15 @@ def _evaluate_split(
     return summary, line_rows, pred_df, raw_metrics
 
 
-def _compute_league_quality(train_predictions: pd.DataFrame) -> dict:
+def _compute_league_quality(pred_df: pd.DataFrame) -> dict:
     """
-    Classify each league's signal tier strictly from Train (50%) predictions (zero Holdout peeking):
+    Classify each league's signal tier on the supplied historical predictions:
       - Red (Low-Signal): AUC < 0.55 or r < 0.08
       - Amber (Watch / Weak): AUC < 0.58 or r < 0.14 or |O9.5 gap| >= 3.0% or Log-Loss gain < 0
       - Green (Strong): AUC >= 0.58 and r >= 0.14 and |O9.5 gap| < 3.0% and Log-Loss gain >= 0
     """
     league_quality = {}
-    for lg, grp in train_predictions.groupby("league"):
+    for lg, grp in pred_df.groupby("league"):
         y = grp["actual_corners"].to_numpy(dtype=float)
         lam = grp["pred_lambda"].to_numpy(dtype=float)
         p95 = np.clip(grp["p_over_9_5"].to_numpy(dtype=float), 1e-6, 1.0 - 1e-6)
@@ -1309,7 +1309,7 @@ def _compute_league_quality(train_predictions: pd.DataFrame) -> dict:
     return league_quality
 
 
-def _build_league_eval_table(sub_df: pd.DataFrame, league_quality: dict) -> pd.DataFrame:
+def _build_league_eval_table(sub_df: pd.DataFrame, league_quality: dict, train_quality: dict | None = None) -> pd.DataFrame:
     rows = []
     for lg, grp in sub_df.groupby("league"):
         y_g = grp["actual_corners"].to_numpy(dtype=float)
@@ -1319,9 +1319,9 @@ def _build_league_eval_table(sub_df: pd.DataFrame, league_quality: dict) -> pd.D
         y95_g = (y_g > 9.5).astype(float)
         corr = float(np.corrcoef(lam_g, y_g)[0, 1]) if (len(y_g) > 2 and np.std(lam_g) > 0 and np.std(y_g) > 0) else np.nan
         auc95 = _roc_auc_score(y95_g, p95_g)
-        rows.append({
+        rec = {
             "League": lg,
-            "Signal Tier": league_quality.get(lg, {}).get("badge", "—"),
+            "Live Tier (70%)": league_quality.get(lg, {}).get("badge", "—"),
             "Matches": len(grp),
             "Actual Avg": round(float(y_g.mean()), 2),
             "Pred Avg": round(float(lam_g.mean()), 2),
@@ -1331,7 +1331,10 @@ def _build_league_eval_table(sub_df: pd.DataFrame, league_quality: dict) -> pd.D
             "O9.5 Log Loss": round(float(-np.mean(y95_g * np.log(p95_g) + (1.0 - y95_g) * np.log(1.0 - p95_g))), 4),
             "Corr (r)": round(corr, 3) if pd.notna(corr) else np.nan,
             "O9.5 AUC": round(auc95, 4) if pd.notna(auc95) else np.nan,
-        })
+        }
+        if train_quality is not None:
+            rec["Train-50% Tier"] = train_quality.get(lg, {}).get("badge", "—")
+        rows.append(rec)
     return pd.DataFrame(rows).sort_values("O9.5 Log Loss").reset_index(drop=True)
 
 
@@ -1622,11 +1625,13 @@ def train_polyu_bundle(_raw_df: pd.DataFrame, n_rows: int, max_date_str: str) ->
     split_summary = pd.DataFrame([train_sum, test_sum, frozen_ho_sum, comb_sum])
     multiline_summary = pd.DataFrame(train_lines + test_lines)
 
-    # Compute league_quality strictly on Train (50%) to avoid Holdout selection bias
-    league_quality = _compute_league_quality(train_preds)
-    league_train_summary = _build_league_eval_table(train_preds, league_quality)
-    league_holdout_summary = _build_league_eval_table(test_preds, league_quality)
-    league_combined_summary = _build_league_eval_table(eval_predictions, league_quality)
+    # Live trading tier uses ALL pre-2027 historical eval (Combined 70%) so smaller leagues like Bundesliga
+    # don't flip red on a noisy 450-match slice; Train-50% tier is also tracked for unbiased filter auditing.
+    league_quality_train = _compute_league_quality(train_preds)
+    league_quality = _compute_league_quality(eval_predictions)
+    league_train_summary = _build_league_eval_table(train_preds, league_quality, league_quality_train)
+    league_holdout_summary = _build_league_eval_table(test_preds, league_quality, league_quality_train)
+    league_combined_summary = _build_league_eval_table(eval_predictions, league_quality, league_quality_train)
     calibration_train_95 = _build_calibration_table(train_preds)
     calibration_95 = _build_calibration_table(test_preds)
     calibration_combined_95 = _build_calibration_table(eval_predictions)
@@ -1756,6 +1761,7 @@ def train_polyu_bundle(_raw_df: pd.DataFrame, n_rows: int, max_date_str: str) ->
         "league_defaults": league_defaults,
         "league_info": league_info,
         "league_quality": league_quality,
+        "league_quality_train": league_quality_train,
         "league_summary": league_summary,
         "season_summary": season_summary,
         "season_pivot": season_pivot,
