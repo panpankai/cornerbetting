@@ -12,6 +12,7 @@ from db import (
     get_logged_auto_match_keys,
     insert_bets,
     load_bets,
+    load_scan_snapshot,
     make_match_key,
     update_bet,
 )
@@ -148,6 +149,78 @@ def _validation_slice_checkboxes(key_prefix: str) -> tuple[str | None, str]:
         return None, "None"
 
 
+def _is_upcoming_fixture(fx: dict, now_local) -> bool:
+    ko_dt = pd.to_datetime(fx.get("kickoff_hkt"), errors="coerce")
+    if pd.isna(ko_dt):
+        return True
+    if ko_dt.tzinfo is None:
+        ko_dt = ko_dt.tz_localize(HKT_TZ)
+    return ko_dt.to_pydatetime() >= now_local
+
+
+def _hydrate_from_daily_snapshot(force: bool = False) -> tuple[bool, str]:
+    """Load pre-scanned fixtures & corner scans from Supabase cache (0 Odds API credits)."""
+    if st.session_state.get("snapshot_hydrated") and not force:
+        return True, ""
+
+    snap, snap_err = load_scan_snapshot()
+    st.session_state["snapshot_hydrated"] = True
+
+    if snap_err:
+        st.session_state["daily_scan_meta"] = {"error": snap_err}
+        return False, snap_err
+
+    if not snap or snap.get("payload") is None:
+        st.session_state["daily_scan_meta"] = None
+        st.session_state["daily_corner_scans"] = []
+        return False, "No daily GitHub scan snapshot found in Supabase yet."
+
+    payload = snap.get("payload")
+    scanned_at = snap.get("scanned_at_hkt", "—")
+    rem_credits = snap.get("credits_remaining")
+    now_local = now_hkt()
+
+    fx_by_lg = {}
+    corner_scans = []
+
+    if isinstance(payload, dict):
+        raw_fx_map = payload.get("fixtures_by_league") or {}
+        if isinstance(raw_fx_map, dict):
+            fx_by_lg = raw_fx_map
+        raw_scans = payload.get("corner_scans") or []
+        if isinstance(raw_scans, list):
+            corner_scans = raw_scans
+    elif isinstance(payload, list):
+        # Backwards-compatible with list-only snapshots
+        corner_scans = payload
+
+    total_loaded = 0
+    for lg, fx_list in fx_by_lg.items():
+        if not isinstance(fx_list, list):
+            continue
+        upcoming = [fx for fx in fx_list if isinstance(fx, dict) and _is_upcoming_fixture(fx, now_local)]
+        if force or lg not in st.session_state["fixtures_by_league"] or not st.session_state["fixtures_by_league"][lg]:
+            st.session_state["fixtures_by_league"][lg] = upcoming
+            st.session_state["odds_api_meta"][lg] = {
+                "fetched_at": f"{scanned_at} (Daily Cache)",
+                "remaining": rem_credits,
+                "last_cost": "0 (cached)",
+                "source": "cache",
+            }
+        total_loaded += len(upcoming)
+
+    st.session_state["daily_corner_scans"] = corner_scans
+    st.session_state["daily_scan_meta"] = {
+        "scanned_at_hkt": scanned_at,
+        "credits_remaining": rem_credits,
+        "total_fixtures": total_loaded,
+        "total_corner_scans": len(corner_scans),
+        "leagues_cached": sorted(fx_by_lg.keys()),
+        "error": None,
+    }
+    return True, f"Loaded daily cache from {scanned_at} ({total_loaded} upcoming fixtures, 0 API credits)."
+
+
 _inject_copy_table_css()
 
 
@@ -172,6 +245,15 @@ if "hkjc_last_preview" not in st.session_state:
 
 if "auto_scan_report" not in st.session_state:
     st.session_state["auto_scan_report"] = {}
+
+if "snapshot_hydrated" not in st.session_state:
+    st.session_state["snapshot_hydrated"] = False
+
+if "daily_scan_meta" not in st.session_state:
+    st.session_state["daily_scan_meta"] = None
+
+if "daily_corner_scans" not in st.session_state:
+    st.session_state["daily_corner_scans"] = []
 
 
 # ============================================================
@@ -219,12 +301,14 @@ else:
 db_ok, db_msg = check_cloud_connection()
 if db_ok:
     st.sidebar.success(f"Cloud DB: {db_msg}")
+    _hydrate_from_daily_snapshot(force=False)
 else:
     st.sidebar.error(f"Cloud DB Error: {db_msg}")
 
 if st.sidebar.button("Refresh Model & Recheck Connections", width="stretch"):
     st.cache_data.clear()
     st.cache_resource.clear()
+    st.session_state["snapshot_hydrated"] = False
     st.rerun()
 
 
@@ -297,6 +381,17 @@ def _ev_action_row_css(row) -> str:
 with tab_slate:
     st.subheader(f"Upcoming {selected_league} Fixtures — Fair Odds & Inline HKJC EV Scanner")
 
+    dmeta = st.session_state.get("daily_scan_meta")
+    if dmeta and not dmeta.get("error"):
+        rem_txt = str(dmeta["credits_remaining"]) if dmeta.get("credits_remaining") is not None else "—"
+        st.info(
+            f"**Daily GitHub Auto-Cache Active (0 API credits used here):** Last scanned **{dmeta['scanned_at_hkt']}** · "
+            f"**{dmeta['total_fixtures']}** upcoming fixture(s) cached across {len(dmeta.get('leagues_cached', []))} league(s) · "
+            f"**{dmeta['total_corner_scans']}** EU corner scan(s) · Odds API credits left: **{rem_txt}**."
+        )
+    elif dmeta and dmeta.get("error"):
+        st.caption(f"Daily cache unavailable ({dmeta['error']}). You can still fetch fixtures live below.")
+
     if lg_quality.get("tier") == "red":
         st.error(
             f"**{selected_league} Caution ({lg_quality.get('badge', 'Low-Signal')}):** "
@@ -327,19 +422,28 @@ with tab_slate:
             cl_lg = cl_lg[cl_lg["League"] == selected_league].drop(columns=["League"]).reset_index(drop=True)
             render_copyable_table(cl_lg, formatters={"Line": _num_fmt(1)})
 
-    fc1, fc2, fc3 = st.columns([1.8, 1.8, 2.4])
+    fc0, fc1, fc2, fc3 = st.columns([1.4, 1.7, 1.6, 2.0])
+    with fc0:
+        if st.button("Reload Daily Cache (0 credits)", width="stretch", disabled=not db_ok):
+            ok_c, msg_c = _hydrate_from_daily_snapshot(force=True)
+            if ok_c:
+                st.success(msg_c)
+                st.rerun()
+            else:
+                st.warning(msg_c)
     with fc1:
         if st.button(
-            f"Fetch Upcoming {selected_league} Fixtures (2 credits)",
+            f"Fetch Live {selected_league} (2 credits)",
             type="primary",
             width="stretch",
             disabled=not bool(api_key),
         ):
-            with st.spinner(f"Fetching upcoming {selected_league} EU sharp odds..."):
+            with st.spinner(f"Fetching live {selected_league} EU sharp odds..."):
                 fx_list, meta = fetch_upcoming_fixtures_and_odds(
                     selected_league, api_key, team_stats, days_ahead=horizon_days
                 )
-                meta["fetched_at"] = now_hkt().strftime("%Y-%m-%d %H:%M HKT")
+                meta["fetched_at"] = now_hkt().strftime("%Y-%m-%d %H:%M HKT") + " (Live)"
+                meta["source"] = "live"
                 st.session_state["odds_api_meta"][selected_league] = meta
                 if meta.get("error"):
                     st.error(meta["error"])
@@ -391,16 +495,17 @@ with tab_slate:
                     )
     with fc3:
         meta_cur = st.session_state["odds_api_meta"].get(selected_league, {})
-        if meta_cur.get("remaining") is not None:
+        if meta_cur.get("fetched_at"):
+            rem_s = meta_cur.get("remaining")
+            rem_part = f" | Credits Left: **{rem_s}**" if rem_s is not None else ""
             st.caption(
-                f"Last fetched: **{meta_cur.get('fetched_at', '—')}** | "
-                f"API Credits Remaining: **{meta_cur['remaining']}** "
-                f"(last call: {meta_cur.get('last_cost', '2')} credits, EU Pinnacle-priority)."
+                f"Data: **{meta_cur.get('fetched_at', '—')}**{rem_part} "
+                f"(cost: {meta_cur.get('last_cost', '2')})."
             )
         else:
             st.caption(
-                "Click **Fetch Upcoming Fixtures** to load schedules & Pinnacle/EU 1X2/Goals odds (2 credits). "
-                "**Auto-Fetch HKJC Corners (Beta)** uses 0 Odds API credits."
+                "Daily GitHub cache auto-loads for active leagues (**0 credits**). "
+                "Use **Fetch Live** only for an immediate refresh (2 credits)."
             )
 
     if st.session_state["hkjc_fetch_status"]:
@@ -412,7 +517,20 @@ with tab_slate:
         else:
             st.info(msg)
 
-    fixtures = st.session_state["fixtures_by_league"].get(selected_league, [])
+    all_league_fixtures = st.session_state["fixtures_by_league"].get(selected_league, [])
+    # Apply sidebar Fixture Horizon filter cleanly to cached/live fixtures
+    now_filter = now_hkt()
+    fixtures = []
+    for fx in all_league_fixtures:
+        ko_dt = pd.to_datetime(fx.get("kickoff_hkt"), errors="coerce")
+        if pd.isna(ko_dt):
+            fixtures.append(fx)
+            continue
+        if ko_dt.tzinfo is None:
+            ko_dt = ko_dt.tz_localize(HKT_TZ)
+        hrs_diff = (ko_dt.to_pydatetime() - now_filter).total_seconds() / 3600.0
+        if 0.0 <= hrs_diff <= horizon_days * 24.0:
+            fixtures.append(fx)
 
     if not fixtures and st.session_state["hkjc_last_preview"]:
         with st.expander(f"Preview Fetched HKJC CHL Lines ({len(st.session_state['hkjc_last_preview'])})", expanded=True):
@@ -428,7 +546,11 @@ with tab_slate:
             )
 
     if not fixtures:
-        st.info(f"No {selected_league} fixtures loaded yet. Click the Fetch button above (or adjust Fixture Horizon in the sidebar).")
+        st.info(
+            f"No {selected_league} fixtures loaded in the next {horizon_days} day(s). "
+            "If this league was skipped in the daily cache (e.g., low-signal league) or hasn't scanned yet, "
+            "click **Fetch Live** above or increase **Fixture Horizon** in the sidebar."
+        )
     else:
         profiles = team_stats.get(selected_league, {})
         slate_rows = []
@@ -668,15 +790,54 @@ with tab_slate:
                 row_style_fn=_ev_action_row_css,
             )
 
+        # Cached daily EU/Pinnacle corner-odds scan results (0 API credits)
+        cached_scans = [
+            s for s in st.session_state.get("daily_corner_scans", [])
+            if isinstance(s, dict) and s.get("league") == selected_league
+        ]
+        if cached_scans:
+            with st.expander(
+                f"🤖 Daily GitHub Auto-Scan Corner Results — {selected_league} ({len(cached_scans)} match(es), 0 credits)",
+                expanded=True,
+            ):
+                cs_rows = []
+                for s in cached_scans:
+                    bp = s.get("best_play") or {}
+                    play_str = (
+                        f"{bp.get('bet_side')} {bp.get('line')} @ {bp.get('odds'):.2f} ({bp.get('source', 'EU')})"
+                        if bp
+                        else "—"
+                    )
+                    cs_rows.append({
+                        "Kickoff (HKT)": s.get("kickoff_hkt", "—"),
+                        "Match": f"{s.get('home_team', '')} vs {s.get('away_team', '')}",
+                        "Exp Total": s.get("mu_total"),
+                        "κ̂": s.get("kappa"),
+                        "Decision": s.get("decision", "—"),
+                        "EU Best Play": play_str,
+                        "EV %": bp.get("model_ev_pct") if bp else np.nan,
+                        "Model P %": bp.get("model_prob") if bp else np.nan,
+                        "Holdout Ref": s.get("holdout_worth", "—"),
+                    })
+                render_copyable_table(
+                    pd.DataFrame(cs_rows),
+                    formatters={
+                        "Exp Total": _num_fmt(2),
+                        "κ̂": _num_fmt(1),
+                        "EV %": _num_fmt(2, suffix="%", signed=True),
+                        "Model P %": _num_fmt(1, suffix="%"),
+                    },
+                )
+
         st.markdown("---")
         with st.expander(
-            f"Auto Model Book Scanner — Pinnacle/EU Corners [{model_tag}] (1 credit / match / region)",
+            f"Manual Auto Model Book Scanner — Pinnacle/EU Corners [{model_tag}] (1 credit / match / region)",
             expanded=False,
         ):
             st.caption(
-                f"Uses **{model_tag}** to scan `alternate_totals_corners` per event inside the kickoff window and log the best "
-                f"`+EV ≥ {min_ev_threshold:.1f}%` bet straight into **Auto Model Book (`auto_pinnacle`)**. "
-                "Already-logged `match_key`s are skipped **before** calling the API to save credits and prevent double-betting."
+                f"Optional manual trigger (GitHub Actions already runs this once per day). Uses **{model_tag}** to scan "
+                f"`alternate_totals_corners` per event inside the kickoff window and log the best `+EV ≥ {min_ev_threshold:.1f}%` "
+                "bet straight into **Auto Model Book (`auto_pinnacle`)**. Already-logged `match_key`s are skipped **before** calling the API."
             )
             ac1, ac2, ac3 = st.columns([1.8, 1.0, 1.0])
             with ac1:
@@ -763,7 +924,7 @@ with tab_slate:
                             st.session_state["odds_api_meta"].setdefault(selected_league, {}).update({
                                 "remaining": c_meta["remaining"],
                                 "last_cost": c_meta.get("last_cost"),
-                                "fetched_at": now_hkt().strftime("%Y-%m-%d %H:%M HKT"),
+                                "fetched_at": now_hkt().strftime("%Y-%m-%d %H:%M HKT") + " (Live)",
                             })
                         if c_meta.get("error"):
                             report_rows.append({"Match": f"{h_team} vs {a_team}", "Result": f"Error: {c_meta['error']}"})
@@ -1466,7 +1627,7 @@ with tab_ledger:
             _render_ledger_section(
                 df_auto,
                 key_prefix="auto_pinnacle",
-                empty_msg="No automated Pinnacle/EU bets yet. Open 'Auto Model Book Scanner' in Tab 1 to scan eligible fixtures.",
+                empty_msg="No automated Pinnacle/EU bets yet. Daily GitHub Actions will log them automatically, or open 'Manual Auto Model Book Scanner' in Tab 1.",
                 show_source=False,
             )
         with sub_all:
