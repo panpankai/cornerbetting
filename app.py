@@ -13,10 +13,12 @@ from db import (
     update_bet,
 )
 from model import (
+    CORNER_STAT_LINES,
     HKT_TZ,
     LEAGUE_CONFIG,
     calculate_ev,
     calculate_staking,
+    evaluate_holdout_play_worth,
     extract_tg_sup,
     fetch_all_football_data,
     fetch_event_corners_odds,
@@ -64,6 +66,19 @@ if "auto_scan_report" not in st.session_state:
 st.sidebar.title("Corner Edge Engine")
 selected_league = st.sidebar.selectbox("Select League", list(LEAGUE_CONFIG.keys()))
 
+st.sidebar.subheader("Live Prediction Engine")
+model_mode = st.sidebar.radio(
+    "Active Live Model (Tabs 1–2 & Auto Book)",
+    ["Production (100% Up-to-Date)", "Validation Split (30/50 Frozen)"],
+    index=0,
+    help=(
+        "Production trains through the latest match using leak-free causal rolling league anchors (recommended for live betting). "
+        "Validation Split uses the frozen 30/50 split from Tab 4 for side-by-side comparison."
+    ),
+)
+use_prod_model = model_mode.startswith("Production")
+model_tag = "Prod 100%" if use_prod_model else "Split 30/50"
+
 st.sidebar.subheader("Staking & Confidence Settings")
 flat_unit = st.sidebar.number_input("Even (Flat) Bet Size ($)", min_value=10.0, max_value=10000.0, value=100.0, step=10.0)
 sizing_mode = st.sidebar.radio("Confidence Bet Sizing", ["EV Tiers", "Quarter-Kelly"], horizontal=True)
@@ -102,7 +117,7 @@ if st.sidebar.button("Refresh Model & Recheck Connections", width="stretch"):
 # Load Historical Data & Train PolyU Model (Cached)
 # ============================================================
 
-with st.spinner("Loading Big Five historical corner data & training PolyU Negative Binomial model..."):
+with st.spinner("Loading Big Five historical corner data & training PolyU Negative Binomial models..."):
     raw_df, fetch_notes = fetch_all_football_data()
 
 if raw_df.empty:
@@ -110,18 +125,29 @@ if raw_df.empty:
     st.stop()
 
 bundle = train_polyu_bundle(raw_df, len(raw_df), str(raw_df["Date"].max()))
-model = bundle["model"]
-encoder = bundle["encoder"]
+val_model = bundle["model"]
+val_encoder = bundle["encoder"]
+model = bundle["prod_model"] if use_prod_model else val_model
+encoder = bundle["prod_encoder"] if use_prod_model else val_encoder
 team_stats = bundle["team_stats"]
 league_defaults = bundle["league_defaults"]
 lg_info = bundle["league_info"].get(selected_league, {})
+lg_quality = bundle["league_quality"].get(selected_league, {})
+prod_meta = bundle["prod_meta"]
 
 st.title(f"Corner Edge — {selected_league}")
+active_kappa = lg_info.get("prod_kappa", 0.0) if use_prod_model else lg_info.get("kappa", 0.0)
+active_window = (
+    f"{prod_meta['train_date_min']} → {prod_meta['train_date_max']} ({prod_meta['train_n']:,} matches)"
+    if use_prod_model
+    else f"{bundle['metrics']['train_date_min']} → {bundle['metrics']['train_date_max']} ({bundle['metrics']['train_n']:,} matches)"
+)
 st.caption(
-    f"PolyU NB+Shape Model trained on {bundle['metrics']['total_matches']:,} Big Five matches "
-    f"({selected_league}: {lg_info.get('matches', 0):,} matches through {lg_info.get('latest_date', '—')}, "
+    f"Active Engine: **{model_tag}** ({active_window}) | "
+    f"{selected_league} Quality: **{lg_quality.get('badge', '—')}** "
+    f"(r={lg_quality.get('corr', 0.0):.3f}, O9.5 AUC={lg_quality.get('auc95', 0.0):.3f}) | "
     f"Avg {lg_info.get('avg_corners', 0.0):.2f} corners, VMR {lg_info.get('vmr', 0.0):.3f}, "
-    f"Enc. κ = {lg_info.get('kappa', 0.0):.1f}) | Updated {bundle['updated_at']}"
+    f"Active κ = {active_kappa:.1f} | Updated {bundle['updated_at']}"
 )
 
 tab_slate, tab_calc, tab_ledger, tab_diag = st.tabs([
@@ -136,8 +162,48 @@ tab_slate, tab_calc, tab_ledger, tab_diag = st.tabs([
 # TAB 1: UPCOMING SLATE & INLINE HKJC SCANNER
 # ============================================================
 
+def _style_ev_action_row(row):
+    tag = str(row.get("HO Edge Tag", ""))
+    if "🟢" in tag:
+        bg, fg = "#d4edda", "#155724"
+    elif "🔴" in tag:
+        bg, fg = "#f8d7da", "#721c24"
+    else:
+        bg, fg = "#fff3cd", "#856404"
+    return [f"background-color: {bg}; color: {fg}; font-weight: 600;" for _ in row]
+
+
 with tab_slate:
     st.subheader(f"Upcoming {selected_league} Fixtures — Fair Odds & Inline HKJC EV Scanner")
+
+    # League-level validation guardrail banner
+    if lg_quality.get("tier") == "red":
+        st.error(
+            f"**{selected_league} Caution ({lg_quality.get('badge', 'Low-Signal')}):** "
+            f"Historical validation showed near-zero predictive correlation (`r = {lg_quality.get('corr', 0.0):.3f}`, "
+            f"`O9.5 AUC = {lg_quality.get('auc95', 0.0):.3f}`). Treat raw +EV signals here cautiously."
+        )
+    elif lg_quality.get("tier") == "amber":
+        st.warning(
+            f"**{selected_league} Calibration Note ({lg_quality.get('badge', 'Watch Bias')}):** "
+            f"Historical Over 9.5 actual-vs-predicted gap was `{lg_quality.get('gap95_pct', 0.0):+.1f}%`. "
+            "High-conviction Overs have performed well, whereas Under plays warrant extra scrutiny."
+        )
+
+    # Selected-league Corner-Level Big/Small Win-Rate Reference Strip
+    with st.expander(
+        f"📊 {selected_league} Win Rates Across Corner Levels (Big / Small — W/N % & Break-Even Odds)",
+        expanded=False,
+    ):
+        cl_scope = st.radio(
+            "Validation Slice",
+            ["Holdout (20% Unseen)", "Combined (70% Train + Holdout)"],
+            horizontal=True,
+            key=f"t1_cl_scope_{selected_league}",
+        )
+        cl_src = bundle["corner_level_holdout"] if cl_scope.startswith("Holdout") else bundle["corner_level_combined"]
+        cl_lg = cl_src[cl_src["League"] == selected_league].drop(columns=["League"]).reset_index(drop=True)
+        st.dataframe(cl_lg, width="stretch", hide_index=True)
 
     fc1, fc2, fc3 = st.columns([1.8, 1.8, 2.4])
     with fc1:
@@ -241,6 +307,7 @@ with tab_slate:
     else:
         profiles = team_stats.get(selected_league, {})
         slate_rows = []
+        actionable_cards = []
         recordable_picks = []
 
         for fx in fixtures:
@@ -279,13 +346,25 @@ with tab_slate:
             else:
                 best_side, best_ev, best_prob, best_odds = None, np.nan, np.nan, np.nan
 
+            ho_tag = "—"
+            ho_worth = "—"
+            ho_info = None
+
             if best_side is not None:
                 staking = calculate_staking(
                     best_prob, best_odds, best_ev, push_prob=p_push,
                     flat_unit=flat_unit, bankroll=bankroll,
                     sizing_mode=sizing_mode, min_ev_threshold=min_ev_threshold,
                 )
-                signal = f"{best_side} {hkjc_line} ({staking['confidence_tier']})" if staking["is_play"] else "PASS"
+                if staking["is_play"]:
+                    ho_info = evaluate_holdout_play_worth(
+                        bundle, selected_league, hkjc_line, best_side, best_prob
+                    )
+                    signal = f"{ho_info['short_code']} BUY ({staking['confidence_tier']})"
+                    ho_tag = ho_info["tag"]
+                    ho_worth = ho_info["worth_cell"]
+                else:
+                    signal = "PASS"
             else:
                 staking = {"is_play": False, "confidence_tier": "Awaiting HKJC", "kelly_pct": 0.0, "flat_stake": 0.0, "conf_stake": 0.0}
                 signal = "Awaiting HKJC"
@@ -317,11 +396,28 @@ with tab_slate:
                 "HKJC Under": float(hkjc_under) if has_u else np.nan,
                 "Best EV %": round(best_ev, 2) if pd.notna(best_ev) else np.nan,
                 "Signal": signal,
+                "HO Edge Tag": ho_tag,
+                "HO Worth (W/N)": ho_worth,
                 "Even Stake": staking["flat_stake"],
                 "Conf Stake": staking["conf_stake"],
             })
 
-            if staking["is_play"]:
+            if staking["is_play"] and ho_info is not None:
+                actionable_cards.append({
+                    "Kickoff (HKT)": fx["kickoff_hkt"],
+                    "Match": match_disp,
+                    "Pick": f"{ho_info['short_code']} ({best_side} {hkjc_line:.1f})",
+                    "HKJC Odds": round(best_odds, 2),
+                    "Model P %": round(best_prob * 100.0, 1),
+                    "Best EV %": round(best_ev, 2),
+                    "HO Edge Tag": ho_info["tag"],
+                    "HO Model WR": f"{ho_info['model_wn']} ({ho_info['basis']})",
+                    "HO League Raw WR": ho_info["raw_wn"],
+                    "HO BE Odds": ho_info["be_odds"],
+                    "Combined 70% WR": ho_info["combined_wn"],
+                    "Even Stake": staking["flat_stake"],
+                    "Conf Stake": staking["conf_stake"],
+                })
                 recordable_picks.append({
                     "bet_source": "manual_hkjc",
                     "match_key": make_match_key(selected_league, fx["match_date"], h_team, a_team),
@@ -343,7 +439,7 @@ with tab_slate:
                     "flat_stake": staking["flat_stake"],
                     "conf_stake": staking["conf_stake"],
                     "status": "Pending",
-                    "notes": f"HKJC Slate ({fx['odds_source']})",
+                    "notes": f"HKJC Slate ({fx['odds_source']}) [{model_tag}] | {ho_info['worth_short']}",
                 })
 
         df_slate = pd.DataFrame(slate_rows)
@@ -353,8 +449,9 @@ with tab_slate:
         disabled_cols = [c for c in display_cols if c not in editable_cols]
 
         st.caption(
-            "Compare **Fair 9.5 / 10.5 (O/U)** against HKJC's board. Type actual **HKJC Line / Over / Under** odds into "
-            "the editable columns and click **Apply HKJC Odds & Recalculate EV**. (`*` = league-average fallback for unmatched team.)"
+            "Compare **Fair 9.5 / 10.5 (O/U)** against HKJC's board. Enter **HKJC Line / Over / Under** odds and click "
+            "**Apply HKJC Odds & Recalculate EV**. Actionable `+EV` plays automatically display **HO Edge Tag** and "
+            "**HO Worth (W/N)** (e.g. `9.5b → 63/92 (68.5%) | Lg 109/192 (56.8%)`). (`*` = league-average fallback.)"
         )
 
         edited_slate = st.data_editor(
@@ -413,10 +510,27 @@ with tab_slate:
                 st.session_state["hkjc_fetch_status"] = None
                 st.rerun()
 
+        # Color-coded Actionable +EV Summary Table (true green / amber / red highlights)
+        if actionable_cards:
+            st.markdown(f"#### 🎯 Color-Coded Actionable +EV Plays ({len(actionable_cards)})")
+            df_act = pd.DataFrame(actionable_cards).sort_values("Best EV %", ascending=False).reset_index(drop=True)
+            styled_act = df_act.style.apply(_style_ev_action_row, axis=1).format({
+                "HKJC Odds": "{:.2f}",
+                "Model P %": "{:.1f}%",
+                "Best EV %": "{:+.2f}%",
+                "HO BE Odds": lambda v: f"{v:.2f}" if pd.notna(v) else "—",
+                "Even Stake": "${:.0f}",
+                "Conf Stake": "${:.0f}",
+            })
+            st.dataframe(styled_act, width="stretch", hide_index=True)
+
         st.markdown("---")
-        with st.expander("Auto Model Book Scanner — Pinnacle/EU Corners (1 credit / match / region)", expanded=False):
+        with st.expander(
+            f"Auto Model Book Scanner — Pinnacle/EU Corners [{model_tag}] (1 credit / match / region)",
+            expanded=False,
+        ):
             st.caption(
-                "Scans `alternate_totals_corners` per event inside the kickoff window and logs the best "
+                f"Uses **{model_tag}** to scan `alternate_totals_corners` per event inside the kickoff window and log the best "
                 f"`+EV ≥ {min_ev_threshold:.1f}%` bet straight into **Auto Model Book (`auto_pinnacle`)**. "
                 "Already-logged `match_key`s are skipped **before** calling the API to save credits and prevent double-betting."
             )
@@ -439,6 +553,14 @@ with tab_slate:
                     key=f"auto_reg_{selected_league}",
                 )
             credit_per_match = len([r for r in corner_regions.split(",") if r.strip()])
+
+            allow_low_signal = True
+            if lg_quality.get("tier") == "red":
+                allow_low_signal = st.checkbox(
+                    f"Override Low-Signal Guardrail and allow Auto-Scan on {selected_league}",
+                    value=False,
+                    key=f"auto_override_red_{selected_league}",
+                )
 
             existing_auto_df, _ = load_bets()
             logged_auto_keys = get_logged_auto_match_keys(existing_auto_df)
@@ -469,7 +591,7 @@ with tab_slate:
 
             if st.button(
                 f"Run Auto-Scan ({len(in_window)} match(es), {est_credits} credits)",
-                disabled=(not bool(api_key) or len(in_window) == 0),
+                disabled=(not bool(api_key) or len(in_window) == 0 or not allow_low_signal),
                 width="stretch",
                 key=f"auto_scan_btn_{selected_league}",
             ):
@@ -521,6 +643,9 @@ with tab_slate:
                             })
                             continue
 
+                        ho_auto = evaluate_holdout_play_worth(
+                            bundle, selected_league, play["line"], play["bet_side"], play["model_prob"] / 100.0
+                        )
                         to_insert.append({
                             "bet_source": "auto_pinnacle",
                             "match_key": mk,
@@ -542,10 +667,12 @@ with tab_slate:
                             "flat_stake": play["flat_stake"],
                             "conf_stake": play["conf_stake"],
                             "status": "Pending",
-                            "notes": f"Auto ({play['source']}, {hrs_away:.1f}h pre-KO)",
+                            "notes": f"Auto ({play['source']}, {hrs_away:.1f}h pre-KO) [{model_tag}] | {ho_auto['worth_short']}",
                         })
                         report_rows.append({
                             "Match": f"{h_team} vs {a_team}",
+                            "HO Edge": ho_auto["tag"],
+                            "HO Worth": ho_auto["worth_short"],
                             "Result": f"LOG {play['bet_side']} {play['line']} @ {play['odds']:.2f} ({play['model_ev_pct']:+.2f}% EV, {play['source']})",
                         })
 
@@ -680,16 +807,22 @@ with tab_calc:
                 flat_unit=flat_unit, bankroll=bankroll,
                 sizing_mode=sizing_mode, min_ev_threshold=min_ev_threshold,
             )
+            ho_calc = evaluate_holdout_play_worth(bundle, selected_league, bet_line, bet_side, sel_prob)
 
-            s1, s2, s3, s4 = st.columns(4)
+            s1, s2, s3, s4, s5 = st.columns(5)
             s1.metric(
                 "Model Win Prob",
                 f"{sel_prob*100:.1f}%",
                 f"Fair {sel_fair:.2f}" + (f" | Push {p_push*100:.1f}%" if p_push > 0 else ""),
             )
             s2.metric("Expected Value", f"{ev_val:+.2f}%", staking["confidence_tier"])
-            s3.metric("Even (Flat) Stake", f"${staking['flat_stake']:.2f}")
-            s4.metric(
+            s3.metric(
+                f"Holdout Ref ({ho_calc['short_code']})",
+                ho_calc["model_wn"],
+                f"{ho_calc['tag']} | Lg {ho_calc['raw_wn']}",
+            )
+            s4.metric("Even (Flat) Stake", f"${staking['flat_stake']:.2f}")
+            s5.metric(
                 f"Confidence Stake ({sizing_mode})",
                 f"${staking['conf_stake']:.2f}",
                 f"¼-Kelly: {staking['kelly_pct']:.2f}%",
@@ -712,6 +845,8 @@ with tab_calc:
                 rec_flat = staking["flat_stake"] if staking["is_play"] else round(float(flat_unit), 2)
                 rec_conf = staking["conf_stake"] if staking["is_play"] else 0.0
                 rec_date_str = bet_date.strftime("%Y-%m-%d")
+                base_note = notes_input.strip() if notes_input else ""
+                full_note = f"{base_note} [{model_tag}] | {ho_calc['worth_short']}".strip()
                 rec = {
                     "bet_source": "manual_hkjc",
                     "match_key": make_match_key(selected_league, rec_date_str, home_team, away_team),
@@ -733,7 +868,7 @@ with tab_calc:
                     "flat_stake": rec_flat,
                     "conf_stake": rec_conf,
                     "status": "Pending",
-                    "notes": notes_input.strip() if notes_input else None,
+                    "notes": full_note,
                 }
                 existing, _ = load_bets()
                 if bet_exists(existing, rec):
@@ -1166,22 +1301,53 @@ with tab_diag:
         f"{mt['test_date_min']} to {mt['test_date_max']}",
     )
     st.caption(
-        f"**Chronological Splits:** Pre-Train 30% ({mt['pre_n']:,} matches, {mt['pre_date_min']} → {mt['pre_date_max']}) "
+        f"**Chronological Validation Splits (Tab 4):** Pre-Train 30% ({mt['pre_n']:,} matches, {mt['pre_date_min']} → {mt['pre_date_max']}) "
         f"for league baseline & κ | Train 50% ({mt['train_n']:,} matches, {mt['train_date_min']} → {mt['train_date_max']}) "
         f"for β / α weights | Holdout 20% ({mt['test_n']:,} unseen future matches, {mt['test_date_min']} → {mt['test_date_max']}). "
-        "Note: individual **team** features use only **last-10 overall / last-8 venue** matches, not the 3-year league mean."
+        f"**Live Production Engine:** causal rolling encoding trained on {prod_meta['train_n']:,} matches "
+        f"({prod_meta['train_date_min']} → {prod_meta['train_date_max']}), live anchors from {prod_meta['anchor_n']:,} recent matches."
     )
 
-    st.markdown("**Train (50%) vs. Holdout (20%) Performance Comparison**")
+    st.markdown("**1. Train (50%) vs. Holdout (20%) vs. Combined (70%) Summary**")
     st.dataframe(bundle["split_summary"], width="stretch", hide_index=True)
 
-    c_lg, c_cal = st.columns([1.35, 1.0])
+    val_scope = st.radio(
+        "Validation Detail Slice",
+        ["Holdout (20% Unseen)", "Combined (70% Train + Holdout)"],
+        horizontal=True,
+        key="tab4_val_scope",
+    )
+    is_ho = val_scope.startswith("Holdout")
+
+    c_lg, c_cal = st.columns([1.45, 1.0])
     with c_lg:
-        st.markdown("**Holdout (20%) Performance & Bias by League**")
-        st.dataframe(bundle["league_holdout_summary"], width="stretch", hide_index=True)
+        st.markdown(f"**2. League Performance, Bias & Signal Tier ({val_scope})**")
+        st.dataframe(
+            bundle["league_holdout_summary"] if is_ho else bundle["league_combined_summary"],
+            width="stretch",
+            hide_index=True,
+        )
     with c_cal:
-        st.markdown("**Holdout Over 9.5 Calibration**")
-        st.dataframe(bundle["calibration_95"], width="stretch", hide_index=True)
+        st.markdown(f"**3. Over 9.5 Calibration ({val_scope})**")
+        st.dataframe(
+            bundle["calibration_95"] if is_ho else bundle["calibration_combined_95"],
+            width="stretch",
+            hide_index=True,
+        )
+
+    st.markdown(f"**4. Corner-Level Big (b) / Small (s) Win Rates by League ({val_scope})**")
+    cl_df = bundle["corner_level_holdout"] if is_ho else bundle["corner_level_combined"]
+    lg_filter = st.multiselect(
+        "Filter Leagues",
+        list(LEAGUE_CONFIG.keys()),
+        default=list(LEAGUE_CONFIG.keys()),
+        key="tab4_cl_lg_filter",
+    )
+    st.dataframe(
+        cl_df[cl_df["League"].isin(lg_filter)].reset_index(drop=True),
+        width="stretch",
+        hide_index=True,
+    )
 
     with st.expander("Multi-Line Accuracy (Over 8.5, 9.5, 10.5, 11.5) — Train vs. Holdout"):
         st.dataframe(bundle["multiline_summary"], width="stretch", hide_index=True)
@@ -1195,7 +1361,10 @@ with tab_diag:
     )
 
     st.markdown("---")
-    st.markdown("**League Corner Summary (Avg/VMR: Full 2023–2026 | Enc. Kappa: Pre-Train 30%)**")
+    st.markdown("**5. League Anchors: Pre-Train (30%) vs. Production Recent (550d)**")
+    st.dataframe(bundle["anchor_comparison"], width="stretch", hide_index=True)
+
+    st.markdown("**6. League Corner Summary (Avg/VMR: Full 2023–2026 | Enc. Kappa & Prod Anchor)**")
     st.dataframe(bundle["league_summary"], width="stretch", hide_index=True)
 
     st.markdown("**Average Corners by Season (Year-by-Year)**")
@@ -1205,16 +1374,24 @@ with tab_diag:
 
     cb, ca = st.columns(2)
     with cb:
-        st.markdown("**Mean Equation Weights ($\\log \\lambda$)**")
+        st.markdown("**Mean Equation Weights ($\\log \\lambda$): Validation (30/50) vs. Production (100%)**")
         st.dataframe(
-            pd.DataFrame({"Feature": ["intercept"] + model.mean_features, "Beta": np.round(model.beta_, 4)}),
+            pd.DataFrame({
+                "Feature": ["intercept"] + val_model.mean_features,
+                "Val β (30/50)": np.round(val_model.beta_, 4),
+                "Prod β (100%)": np.round(bundle["prod_model"].beta_, 4),
+            }),
             width="stretch",
             hide_index=True,
         )
     with ca:
-        st.markdown("**Shape Equation Weights ($\\log \\kappa$)**")
+        st.markdown("**Shape Equation Weights ($\\log \\kappa$): Validation (30/50) vs. Production (100%)**")
         st.dataframe(
-            pd.DataFrame({"Feature": ["intercept"] + model.shape_features, "Alpha": np.round(model.alpha_, 4)}),
+            pd.DataFrame({
+                "Feature": ["intercept"] + val_model.shape_features,
+                "Val α (30/50)": np.round(val_model.alpha_, 4),
+                "Prod α (100%)": np.round(bundle["prod_model"].alpha_, 4),
+            }),
             width="stretch",
             hide_index=True,
         )
