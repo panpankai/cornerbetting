@@ -1,1 +1,53 @@
-hi
+name: Auto Corner Scan & Settle (Daily)
+
+on:
+  schedule:
+    # Runs ONCE per day at 10:00 UTC (18:00 HKT).
+    # Want to save even more credits? Change to "0 10 * * 5,6,0,1" (Fri-Mon only).
+    - cron: "0 10 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: auto-corner-scan
+  cancel-in-progress: false
+
+jobs:
+  scan-and-settle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run daily auto scan and settlement
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
+          MIN_EV_PCT: "3.0"
+          MIN_MODEL_PROB: "0.0"
+          FLAT_UNIT: "100.0"
+          BANKROLL: "2000.0"
+          SIZING_MODE: "EV Tiers"
+          CORNER_REGIONS: "eu"
+          WIN_MIN_HOURS: "1.0"
+          WIN_MAX_HOURS: "25.0"
+          SKIP_LOW_SIGNAL_LEAGUES: "true"
+          MAX_EVENT_CALLS_PER_RUN: "25"
+          MIN_REMAINING_CREDITS: "50"
+        run: python auto_scan_job.py
