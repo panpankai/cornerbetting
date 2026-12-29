@@ -412,3 +412,63 @@ def delete_bets_batch(bet_ids: list[int]) -> tuple[bool, str]:
         r for r in st.session_state["local_bets"] if int(r["id"]) not in id_set
     ]
     return True, f"Deleted {len(clean_ids)} bet(s) locally."
+
+CACHE_TABLE = "fixture_scan_cache"
+
+
+def _sanitize_json(obj):
+    if isinstance(obj, dict):
+        return {str(k): _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json(v) for v in obj]
+    return _clean_value(obj)
+
+
+def save_scan_snapshot(scanned_at_hkt: str, rows: list[dict], credits_remaining: int | None = None) -> tuple[bool, str]:
+    """Upsert the latest daily scan snapshot so app.py can load it with 0 API calls."""
+    url, key = _get_supabase_creds()
+    if not url or not key:
+        return False, "Missing Supabase credentials."
+
+    body = {
+        "id": "latest",
+        "scanned_at_hkt": str(scanned_at_hkt),
+        "credits_remaining": int(credits_remaining) if credits_remaining is not None else None,
+        "payload": _sanitize_json(rows),
+    }
+    try:
+        resp = requests.post(
+            f"{url}/rest/v1/{CACHE_TABLE}",
+            headers=_headers(key, prefer="resolution=merge-duplicates,return=representation"),
+            params={"on_conflict": "id"},
+            json=body,
+            timeout=15,
+        )
+        if resp.status_code in (200, 201):
+            return True, f"Saved daily scan snapshot ({len(rows)} fixtures) to Supabase."
+        return False, f"Snapshot save failed ({resp.status_code}): {resp.text[:220]}"
+    except Exception as e:
+        return False, f"Snapshot save error: {e}"
+
+
+def load_scan_snapshot() -> tuple[dict | None, str | None]:
+    """Load the latest pre-scanned fixture snapshot from Supabase (0 Odds API credits)."""
+    url, key = _get_supabase_creds()
+    if not url or not key:
+        return None, "Missing Supabase credentials."
+
+    try:
+        resp = requests.get(
+            f"{url}/rest/v1/{CACHE_TABLE}",
+            headers=_headers(key),
+            params={"id": "eq.latest", "select": "scanned_at_hkt,credits_remaining,payload"},
+            timeout=15,
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            if data:
+                return data[0], None
+            return None, None
+        return None, f"Snapshot read error ({resp.status_code}): {resp.text[:220]}"
+    except Exception as e:
+        return None, f"Snapshot read error: {e}"
