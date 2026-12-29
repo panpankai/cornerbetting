@@ -696,44 +696,74 @@ with tab_slate:
         disabled_cols = [c for c in display_cols if c not in editable_cols]
 
         st.caption(
-            "Compare **Fair 9.5 / 10.5 (O/U)** against HKJC's board. Enter **HKJC Line / Over / Under** odds and click "
-            "**Apply HKJC Odds & Recalculate EV**. All read-only tables copy cleanly with `Ctrl+A`; open the "
-            "**Copyable Slate Table** expander below if you also want to `Ctrl+A` copy this editable slate. (`*` = league-average fallback.)"
+            "Compare **Fair 9.5 / 10.5 (O/U)** against HKJC's board. **View (Copyable)** renders plain HTML so `Ctrl+A` "
+            "or dragging copies headers & rows directly; switch to **Edit HKJC Odds** to type lines/odds manually. (`*` = league-average fallback.)"
         )
 
-        edited_slate = st.data_editor(
-            df_slate[display_cols],
-            width="stretch",
-            hide_index=True,
-            disabled=disabled_cols,
-            column_config={
-                "TG": st.column_config.NumberColumn("TG", format="%.2f"),
-                "SUP": st.column_config.NumberColumn("SUP", format="%+.2f"),
-                "Exp Total": st.column_config.NumberColumn("Exp Total", format="%.2f"),
-                "HKJC Line": st.column_config.NumberColumn("HKJC Line", min_value=5.5, max_value=16.5, step=0.5, format="%.1f"),
-                "HKJC Over": st.column_config.NumberColumn("HKJC Over", min_value=1.01, max_value=15.0, step=0.01, format="%.2f"),
-                "HKJC Under": st.column_config.NumberColumn("HKJC Under", min_value=1.01, max_value=15.0, step=0.01, format="%.2f"),
-                "Best EV %": st.column_config.NumberColumn("Best EV %", format="%+.2f%%"),
-                "Even Stake": st.column_config.NumberColumn("Even Stake", format="$%.0f"),
-                "Conf Stake": st.column_config.NumberColumn("Conf Stake", format="$%.0f"),
-            },
-            key=f"slate_editor_{selected_league}",
+        slate_mode = st.radio(
+            "Slate Table Mode",
+            ["View (Copyable)", "Edit HKJC Odds"],
+            horizontal=True,
+            label_visibility="collapsed",
+            key=f"slate_mode_{selected_league}",
         )
 
-        b1, b2, b3 = st.columns([1.8, 2.2, 1.2])
-        with b1:
-            if st.button("Apply HKJC Odds & Recalculate EV", type="primary", width="stretch"):
-                ed_reset = edited_slate.reset_index(drop=True)
-                for ev_id, (_, ed_row) in zip(event_ids, ed_reset.iterrows()):
-                    st.session_state["hkjc_inputs"][ev_id] = {
-                        "line": float(ed_row["HKJC Line"]) if pd.notna(ed_row["HKJC Line"]) else 9.5,
-                        "over": float(ed_row["HKJC Over"]) if pd.notna(ed_row["HKJC Over"]) else np.nan,
-                        "under": float(ed_row["HKJC Under"]) if pd.notna(ed_row["HKJC Under"]) else np.nan,
-                    }
-                st.rerun()
+        edited_slate = None
+        if slate_mode == "View (Copyable)":
+            render_copyable_table(
+                df_slate[display_cols],
+                formatters={
+                    "TG": _num_fmt(2),
+                    "SUP": _num_fmt(2, signed=True),
+                    "Exp Total": _num_fmt(2),
+                    "Comb Shots/G": _num_fmt(1),
+                    "HKJC Line": _num_fmt(1),
+                    "HKJC Over": _num_fmt(2),
+                    "HKJC Under": _num_fmt(2),
+                    "Best EV %": _num_fmt(2, suffix="%", signed=True),
+                    "Even Stake": _num_fmt(0, prefix="$"),
+                    "Conf Stake": _num_fmt(0, prefix="$"),
+                },
+            )
+        else:
+            edited_slate = st.data_editor(
+                df_slate[display_cols],
+                width="stretch",
+                hide_index=True,
+                disabled=disabled_cols,
+                column_config={
+                    "TG": st.column_config.NumberColumn("TG", format="%.2f"),
+                    "SUP": st.column_config.NumberColumn("SUP", format="%+.2f"),
+                    "Exp Total": st.column_config.NumberColumn("Exp Total", format="%.2f"),
+                    "HKJC Line": st.column_config.NumberColumn("HKJC Line", min_value=5.5, max_value=16.5, step=0.5, format="%.1f"),
+                    "HKJC Over": st.column_config.NumberColumn("HKJC Over", min_value=1.01, max_value=15.0, step=0.01, format="%.2f"),
+                    "HKJC Under": st.column_config.NumberColumn("HKJC Under", min_value=1.01, max_value=15.0, step=0.01, format="%.2f"),
+                    "Best EV %": st.column_config.NumberColumn("Best EV %", format="%+.2f%%"),
+                    "Even Stake": st.column_config.NumberColumn("Even Stake", format="$%.0f"),
+                    "Conf Stake": st.column_config.NumberColumn("Conf Stake", format="$%.0f"),
+                },
+                key=f"slate_editor_{selected_league}",
+            )
+
+        if slate_mode == "Edit HKJC Odds":
+            b1, b2, b3 = st.columns([1.8, 2.2, 1.2])
+            with b1:
+                if st.button("Apply HKJC Odds & Recalculate EV", type="primary", width="stretch"):
+                    ed_reset = edited_slate.reset_index(drop=True)
+                    for ev_id, (_, ed_row) in zip(event_ids, ed_reset.iterrows()):
+                        st.session_state["hkjc_inputs"][ev_id] = {
+                            "line": float(ed_row["HKJC Line"]) if pd.notna(ed_row["HKJC Line"]) else 9.5,
+                            "over": float(ed_row["HKJC Over"]) if pd.notna(ed_row["HKJC Over"]) else np.nan,
+                            "under": float(ed_row["HKJC Under"]) if pd.notna(ed_row["HKJC Under"]) else np.nan,
+                        }
+                    st.rerun()
+        else:
+            b2, b3 = st.columns([2.2, 1.2])
+
         with b2:
             if st.button(
                 f"Record {len(recordable_picks)} Verified +EV Pick(s)",
+                type="primary" if slate_mode == "View (Copyable)" else "secondary",
                 width="stretch",
                 disabled=len(recordable_picks) == 0,
             ):
@@ -756,23 +786,6 @@ with tab_slate:
                     st.session_state["hkjc_inputs"].pop(ev_id, None)
                 st.session_state["hkjc_fetch_status"] = None
                 st.rerun()
-
-        with st.expander("📋 Copyable Slate Table (Ctrl+A Friendly)", expanded=False):
-            render_copyable_table(
-                df_slate[display_cols],
-                formatters={
-                    "TG": _num_fmt(2),
-                    "SUP": _num_fmt(2, signed=True),
-                    "Exp Total": _num_fmt(2),
-                    "Comb Shots/G": _num_fmt(1),
-                    "HKJC Line": _num_fmt(1),
-                    "HKJC Over": _num_fmt(2),
-                    "HKJC Under": _num_fmt(2),
-                    "Best EV %": _num_fmt(2, suffix="%", signed=True),
-                    "Even Stake": _num_fmt(0, prefix="$"),
-                    "Conf Stake": _num_fmt(0, prefix="$"),
-                },
-            )
 
         if actionable_cards:
             st.markdown(f"#### 🎯 Color-Coded Actionable +EV Plays ({len(actionable_cards)})")
@@ -1366,13 +1379,13 @@ def _render_ledger_section(df_sub: pd.DataFrame, key_prefix: str, empty_msg: str
     st.markdown("---")
     st.markdown("#### Full Bet Ledger & Tactical Stats Editor")
     st.caption(
-        "Filter by date, tick **Del?** to remove mis-inputs in bulk, or edit **Actual Corners**, **Wing Attack L/R %**, "
-        "**Dangerous Attacks**, and **Notes**, then click **Save Table Edits**. Open the **Copyable Ledger Table** expander below to copy all headers & rows with `Ctrl+A`."
+        "**View (Copyable)** renders plain HTML so `Ctrl+A` or dragging copies all headers & rows directly; "
+        "switch to **Edit / Delete** to update scores, wing L/R %, notes, or tick **Del?** to remove mis-inputs."
     )
 
     date_counts = df_sub["match_date"].astype(str).value_counts().sort_index(ascending=False)
     date_options = ["All Dates"] + list(date_counts.index)
-    f_col1, f_col2 = st.columns([2, 1])
+    f_col1, f_col2 = st.columns([2, 1.5])
     with f_col1:
         date_choice = st.selectbox(
             "Group / Filter by Match Date",
@@ -1381,10 +1394,11 @@ def _render_ledger_section(df_sub: pd.DataFrame, key_prefix: str, empty_msg: str
             key=f"date_filter_{key_prefix}",
         )
     with f_col2:
-        select_all_del = st.checkbox(
-            "Check all shown for delete",
-            value=False,
-            key=f"sel_all_del_{key_prefix}_{date_choice}",
+        ledger_mode = st.radio(
+            "Ledger Mode",
+            ["View (Copyable)", "Edit / Delete"],
+            horizontal=True,
+            key=f"ledger_mode_{key_prefix}",
         )
 
     view_df = df_sub if date_choice == "All Dates" else df_sub[df_sub["match_date"].astype(str) == date_choice]
@@ -1404,6 +1418,35 @@ def _render_ledger_section(df_sub: pd.DataFrame, key_prefix: str, empty_msg: str
         "bet_side", "line", "odds", "model_exp_corners", "model_ev_pct",
         "confidence_tier", "flat_stake", "conf_stake", "flat_pnl", "conf_pnl",
     ]
+
+    if ledger_mode == "View (Copyable)":
+        render_copyable_table(
+            view_df[display_cols],
+            formatters={
+                "line": _num_fmt(1),
+                "odds": _num_fmt(2),
+                "model_exp_corners": _num_fmt(2),
+                "model_ev_pct": _num_fmt(2, suffix="%", signed=True),
+                "flat_stake": _num_fmt(2, prefix="$"),
+                "conf_stake": _num_fmt(2, prefix="$"),
+                "flat_pnl": _num_fmt(2, prefix="$", signed=True),
+                "conf_pnl": _num_fmt(2, prefix="$", signed=True),
+            },
+        )
+        st.download_button(
+            "Export CSV",
+            view_df.to_csv(index=False).encode("utf-8"),
+            file_name=f"corner_edge_{key_prefix}_{now_hkt().strftime('%Y%m%d')}.csv",
+            mime="text/csv",
+            key=f"dl_btn_{key_prefix}",
+        )
+        return
+
+    select_all_del = st.checkbox(
+        "Check all shown for delete",
+        value=False,
+        key=f"sel_all_del_{key_prefix}_{date_choice}",
+    )
     edit_df = view_df[display_cols].copy().reset_index(drop=True)
     edit_df.insert(0, "Del?", bool(select_all_del))
 
@@ -1517,21 +1560,6 @@ def _render_ledger_section(df_sub: pd.DataFrame, key_prefix: str, empty_msg: str
             mime="text/csv",
             width="stretch",
             key=f"dl_btn_{key_prefix}",
-        )
-
-    with st.expander("📋 Copyable Ledger Table (Ctrl+A Friendly)", expanded=False):
-        render_copyable_table(
-            view_df[display_cols],
-            formatters={
-                "line": _num_fmt(1),
-                "odds": _num_fmt(2),
-                "model_exp_corners": _num_fmt(2),
-                "model_ev_pct": _num_fmt(2, suffix="%", signed=True),
-                "flat_stake": _num_fmt(2, prefix="$"),
-                "conf_stake": _num_fmt(2, prefix="$"),
-                "flat_pnl": _num_fmt(2, prefix="$", signed=True),
-                "conf_pnl": _num_fmt(2, prefix="$", signed=True),
-            },
         )
 
 
