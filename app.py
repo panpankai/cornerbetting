@@ -1,3 +1,6 @@
+import html
+import math
+
 import numpy as np
 import pandas as pd
 import streamlit as st
@@ -13,7 +16,6 @@ from db import (
     update_bet,
 )
 from model import (
-    CORNER_STAT_LINES,
     HKT_TZ,
     LEAGUE_CONFIG,
     calculate_ev,
@@ -34,6 +36,119 @@ from model import (
 )
 
 st.set_page_config(page_title="Corner Edge — PolyU Quantitative Corner Model", layout="wide")
+
+
+# ============================================================
+# Copyable Pure-HTML Table Helpers (Ctrl+A Friendly, Theme-Safe)
+# ============================================================
+
+def _inject_copy_table_css():
+    css = (
+        "<style>"
+        ".copy-table-wrap{overflow-x:auto;margin:0.35rem 0 0.85rem 0;}"
+        ".copy-table{width:100%;border-collapse:collapse;font-size:0.84rem;line-height:1.35;}"
+        ".copy-table th,.copy-table td{border:1px solid rgba(128,128,128,0.32);padding:6px 9px;text-align:left;vertical-align:top;}"
+        ".copy-table th{background-color:rgba(128,128,128,0.16);color:inherit;font-weight:600;white-space:nowrap;}"
+        ".copy-table tbody tr:nth-child(even){background-color:rgba(128,128,128,0.06);}"
+        ".copy-table-empty{font-size:0.85rem;opacity:0.8;padding:4px 0;}"
+        "</style>"
+    )
+    st.markdown(css, unsafe_allow_html=True)
+
+
+def _fmt_cell_default(val) -> str:
+    if val is None:
+        return "—"
+    if isinstance(val, (bool, np.bool_)):
+        return "True" if val else "False"
+    if isinstance(val, (int, np.integer)):
+        return str(int(val))
+    if isinstance(val, (float, np.floating)):
+        fval = float(val)
+        if math.isnan(fval) or math.isinf(fval):
+            return "—"
+        if fval == 0.0:
+            return "0"
+        if abs(fval) < 1.0:
+            return f"{fval:.4f}".rstrip("0").rstrip(".")
+        if abs(fval - round(fval)) < 1e-9 and abs(fval) >= 100.0:
+            return str(int(round(fval)))
+        return f"{fval:.2f}".rstrip("0").rstrip(".")
+    try:
+        if pd.isna(val):
+            return "—"
+    except Exception:
+        pass
+    return str(val)
+
+
+def _num_fmt(decimals: int = 2, prefix: str = "", suffix: str = "", signed: bool = False):
+    def _fn(v):
+        if v is None or (isinstance(v, (float, np.floating)) and (math.isnan(float(v)) or math.isinf(float(v)))):
+            return "—"
+        try:
+            if pd.isna(v):
+                return "—"
+            fv = float(v)
+        except Exception:
+            return str(v)
+        spec = f"{'+' if signed else ''}.{decimals}f"
+        return f"{prefix}{format(fv, spec)}{suffix}"
+
+    return _fn
+
+
+def render_copyable_table(df: pd.DataFrame, formatters: dict | None = None, row_style_fn=None):
+    """Render a plain DOM HTML table so Ctrl+A selects all headers and rows without canvas clicking."""
+    if df is None or df.empty:
+        st.markdown('<div class="copy-table-empty">No rows to display.</div>', unsafe_allow_html=True)
+        return
+    formatters = formatters or {}
+    cols = list(df.columns)
+    thead_cells = "".join(f"<th>{html.escape(str(c))}</th>" for c in cols)
+    body_rows = []
+    for _, row in df.iterrows():
+        rstyle = row_style_fn(row) if row_style_fn else ""
+        tr_attr = f' style="{html.escape(rstyle, quote=True)}"' if rstyle else ""
+        tds = []
+        for c in cols:
+            v = row[c]
+            txt = str(formatters[c](v)) if c in formatters else _fmt_cell_default(v)
+            tds.append(f"<td>{html.escape(txt)}</td>")
+        body_rows.append(f"<tr{tr_attr}>{''.join(tds)}</tr>")
+    html_out = (
+        f'<div class="copy-table-wrap">'
+        f'<table class="copy-table"><thead><tr>{thead_cells}</tr></thead>'
+        f'<tbody>{"".join(body_rows)}</tbody></table></div>'
+    )
+    st.markdown(html_out, unsafe_allow_html=True)
+
+
+def _validation_slice_checkboxes(key_prefix: str) -> tuple[str | None, str]:
+    """
+    Two checkboxes: Train (50%) and Holdout (20% Unseen).
+    If both are checked, returns ('combined', 'Combined (70% Train + Holdout)').
+    """
+    cc1, cc2, cc3 = st.columns([1.2, 1.5, 2.3])
+    with cc1:
+        show_trn = st.checkbox("Train (50%)", value=False, key=f"{key_prefix}_chk_trn")
+    with cc2:
+        show_ho = st.checkbox("Holdout (20% Unseen)", value=True, key=f"{key_prefix}_chk_ho")
+    with cc3:
+        if show_trn and show_ho:
+            st.caption("Showing: **Combined (70% Train + Holdout)**")
+            return "combined", "Combined (70% Train + Holdout)"
+        if show_trn:
+            st.caption("Showing: **Train (50%)**")
+            return "train", "Train (50%)"
+        if show_ho:
+            st.caption("Showing: **Holdout (20% Unseen)**")
+            return "holdout", "Holdout (20% Unseen)"
+        st.caption("Select at least one slice.")
+        return None, "None"
+
+
+_inject_copy_table_css()
 
 
 # ============================================================
@@ -72,8 +187,8 @@ model_mode = st.sidebar.radio(
     ["Production (100% Up-to-Date)", "Validation Split (30/50 Frozen)"],
     index=0,
     help=(
-        "Production trains through the latest match using leak-free causal rolling league anchors (recommended for live betting). "
-        "Validation Split uses the frozen 30/50 split from Tab 4 for side-by-side comparison."
+        "Production trains through the latest match using causal 180d half-life decayed league anchors "
+        "(recommended for live betting). Validation Split uses the frozen 30/50 split from Tab 4."
     ),
 )
 use_prod_model = model_mode.startswith("Production")
@@ -135,10 +250,18 @@ lg_info = bundle["league_info"].get(selected_league, {})
 lg_quality = bundle["league_quality"].get(selected_league, {})
 prod_meta = bundle["prod_meta"]
 
+# True model-predicted dispersion κ̂ (alongside raw encoder κ) for the selected league
+lg_fb = league_defaults.get(selected_league, {"home_for": 5.4, "home_ag": 4.4, "away_for": 4.4, "away_ag": 5.4})
+rep_pred = model.predict_fixture(
+    encoder, selected_league, 2.75, 0.50,
+    lg_fb["home_for"], lg_fb["home_ag"], lg_fb["away_for"], lg_fb["away_ag"],
+)
+active_pred_kappa = rep_pred["kappa"]
+enc_kappa_disp = lg_info.get("prod_kappa", 0.0) if use_prod_model else lg_info.get("kappa", 0.0)
+
 st.title(f"Corner Edge — {selected_league}")
-active_kappa = lg_info.get("prod_kappa", 0.0) if use_prod_model else lg_info.get("kappa", 0.0)
 active_window = (
-    f"{prod_meta['train_date_min']} → {prod_meta['train_date_max']} ({prod_meta['train_n']:,} matches)"
+    f"{prod_meta['train_date_min']} → {prod_meta['train_date_max']} ({prod_meta['train_n']:,} matches, {prod_meta['anchor_mode']})"
     if use_prod_model
     else f"{bundle['metrics']['train_date_min']} → {bundle['metrics']['train_date_max']} ({bundle['metrics']['train_n']:,} matches)"
 )
@@ -147,7 +270,7 @@ st.caption(
     f"{selected_league} Quality: **{lg_quality.get('badge', '—')}** "
     f"(r={lg_quality.get('corr', 0.0):.3f}, O9.5 AUC={lg_quality.get('auc95', 0.0):.3f}) | "
     f"Avg {lg_info.get('avg_corners', 0.0):.2f} corners, VMR {lg_info.get('vmr', 0.0):.3f}, "
-    f"Active κ = {active_kappa:.1f} | Updated {bundle['updated_at']}"
+    f"Active κ̂ = {active_pred_kappa:.1f} (Enc κ = {enc_kappa_disp:.1f}) | Updated {bundle['updated_at']}"
 )
 
 tab_slate, tab_calc, tab_ledger, tab_diag = st.tabs([
@@ -162,21 +285,18 @@ tab_slate, tab_calc, tab_ledger, tab_diag = st.tabs([
 # TAB 1: UPCOMING SLATE & INLINE HKJC SCANNER
 # ============================================================
 
-def _style_ev_action_row(row):
+def _ev_action_row_css(row) -> str:
     tag = str(row.get("HO Edge Tag", ""))
     if "🟢" in tag:
-        bg, fg = "#d4edda", "#155724"
-    elif "🔴" in tag:
-        bg, fg = "#f8d7da", "#721c24"
-    else:
-        bg, fg = "#fff3cd", "#856404"
-    return [f"background-color: {bg}; color: {fg}; font-weight: 600;" for _ in row]
+        return "background-color: #d4edda; color: #155724; font-weight: 600;"
+    if "🔴" in tag:
+        return "background-color: #f8d7da; color: #721c24; font-weight: 600;"
+    return "background-color: #fff3cd; color: #856404; font-weight: 600;"
 
 
 with tab_slate:
     st.subheader(f"Upcoming {selected_league} Fixtures — Fair Odds & Inline HKJC EV Scanner")
 
-    # League-level validation guardrail banner
     if lg_quality.get("tier") == "red":
         st.error(
             f"**{selected_league} Caution ({lg_quality.get('badge', 'Low-Signal')}):** "
@@ -190,20 +310,22 @@ with tab_slate:
             "High-conviction Overs have performed well, whereas Under plays warrant extra scrutiny."
         )
 
-    # Selected-league Corner-Level Big/Small Win-Rate Reference Strip
     with st.expander(
-        f"📊 {selected_league} Win Rates Across Corner Levels (Big / Small — W/N % & Break-Even Odds)",
+        f"📊 {selected_league} Win Rates Across Corner Levels (Big / Small — W/N % | Break-Even Odds)",
         expanded=False,
     ):
-        cl_scope = st.radio(
-            "Validation Slice",
-            ["Holdout (20% Unseen)", "Combined (70% Train + Holdout)"],
-            horizontal=True,
-            key=f"t1_cl_scope_{selected_league}",
-        )
-        cl_src = bundle["corner_level_holdout"] if cl_scope.startswith("Holdout") else bundle["corner_level_combined"]
-        cl_lg = cl_src[cl_src["League"] == selected_league].drop(columns=["League"]).reset_index(drop=True)
-        st.dataframe(cl_lg, width="stretch", hide_index=True)
+        cl_key, cl_label = _validation_slice_checkboxes(f"t1_cl_{selected_league}")
+        if cl_key is None:
+            st.info("Tick **Train (50%)**, **Holdout (20% Unseen)**, or both to view win rates.")
+        else:
+            cl_map = {
+                "train": bundle["corner_level_train"],
+                "holdout": bundle["corner_level_holdout"],
+                "combined": bundle["corner_level_combined"],
+            }
+            cl_lg = cl_map[cl_key]
+            cl_lg = cl_lg[cl_lg["League"] == selected_league].drop(columns=["League"]).reset_index(drop=True)
+            render_copyable_table(cl_lg, formatters={"Line": _num_fmt(1)})
 
     fc1, fc2, fc3 = st.columns([1.8, 1.8, 2.4])
     with fc1:
@@ -294,12 +416,15 @@ with tab_slate:
 
     if not fixtures and st.session_state["hkjc_last_preview"]:
         with st.expander(f"Preview Fetched HKJC CHL Lines ({len(st.session_state['hkjc_last_preview'])})", expanded=True):
-            st.dataframe(
+            render_copyable_table(
                 pd.DataFrame(st.session_state["hkjc_last_preview"])[
                     ["tournament", "raw_home", "raw_away", "hkjc_line", "hkjc_over", "hkjc_under"]
                 ],
-                width="stretch",
-                hide_index=True,
+                formatters={
+                    "hkjc_line": _num_fmt(1),
+                    "hkjc_over": _num_fmt(2),
+                    "hkjc_under": _num_fmt(2),
+                },
             )
 
     if not fixtures:
@@ -450,8 +575,8 @@ with tab_slate:
 
         st.caption(
             "Compare **Fair 9.5 / 10.5 (O/U)** against HKJC's board. Enter **HKJC Line / Over / Under** odds and click "
-            "**Apply HKJC Odds & Recalculate EV**. Actionable `+EV` plays automatically display **HO Edge Tag** and "
-            "**HO Worth (W/N)** (e.g. `9.5b → 63/92 (68.5%) | Lg 109/192 (56.8%)`). (`*` = league-average fallback.)"
+            "**Apply HKJC Odds & Recalculate EV**. All read-only tables copy cleanly with `Ctrl+A`; open the "
+            "**Copyable Slate Table** expander below if you also want to `Ctrl+A` copy this editable slate. (`*` = league-average fallback.)"
         )
 
         edited_slate = st.data_editor(
@@ -510,19 +635,38 @@ with tab_slate:
                 st.session_state["hkjc_fetch_status"] = None
                 st.rerun()
 
-        # Color-coded Actionable +EV Summary Table (true green / amber / red highlights)
+        with st.expander("📋 Copyable Slate Table (Ctrl+A Friendly)", expanded=False):
+            render_copyable_table(
+                df_slate[display_cols],
+                formatters={
+                    "TG": _num_fmt(2),
+                    "SUP": _num_fmt(2, signed=True),
+                    "Exp Total": _num_fmt(2),
+                    "Comb Shots/G": _num_fmt(1),
+                    "HKJC Line": _num_fmt(1),
+                    "HKJC Over": _num_fmt(2),
+                    "HKJC Under": _num_fmt(2),
+                    "Best EV %": _num_fmt(2, suffix="%", signed=True),
+                    "Even Stake": _num_fmt(0, prefix="$"),
+                    "Conf Stake": _num_fmt(0, prefix="$"),
+                },
+            )
+
         if actionable_cards:
             st.markdown(f"#### 🎯 Color-Coded Actionable +EV Plays ({len(actionable_cards)})")
             df_act = pd.DataFrame(actionable_cards).sort_values("Best EV %", ascending=False).reset_index(drop=True)
-            styled_act = df_act.style.apply(_style_ev_action_row, axis=1).format({
-                "HKJC Odds": "{:.2f}",
-                "Model P %": "{:.1f}%",
-                "Best EV %": "{:+.2f}%",
-                "HO BE Odds": lambda v: f"{v:.2f}" if pd.notna(v) else "—",
-                "Even Stake": "${:.0f}",
-                "Conf Stake": "${:.0f}",
-            })
-            st.dataframe(styled_act, width="stretch", hide_index=True)
+            render_copyable_table(
+                df_act,
+                formatters={
+                    "HKJC Odds": _num_fmt(2),
+                    "Model P %": _num_fmt(1, suffix="%"),
+                    "Best EV %": _num_fmt(2, suffix="%", signed=True),
+                    "HO BE Odds": _num_fmt(2),
+                    "Even Stake": _num_fmt(0, prefix="$"),
+                    "Conf Stake": _num_fmt(0, prefix="$"),
+                },
+                row_style_fn=_ev_action_row_css,
+            )
 
         st.markdown("---")
         with st.expander(
@@ -534,7 +678,7 @@ with tab_slate:
                 f"`+EV ≥ {min_ev_threshold:.1f}%` bet straight into **Auto Model Book (`auto_pinnacle`)**. "
                 "Already-logged `match_key`s are skipped **before** calling the API to save credits and prevent double-betting."
             )
-            ac1, ac2 = st.columns([2, 1])
+            ac1, ac2, ac3 = st.columns([1.8, 1.0, 1.0])
             with ac1:
                 win_min, win_max = st.slider(
                     "Kickoff Lock-In Window (hours from now)",
@@ -551,6 +695,16 @@ with tab_slate:
                     index=0,
                     help="eu = 1 credit/match (Pinnacle priority). eu,uk = 2 credits/match.",
                     key=f"auto_reg_{selected_league}",
+                )
+            with ac3:
+                auto_min_prob = st.number_input(
+                    "Min Model Prob (%)",
+                    min_value=0.0,
+                    max_value=80.0,
+                    value=0.0,
+                    step=5.0,
+                    help="Set to 55.0 to log only High-Conviction plays.",
+                    key=f"auto_minp_{selected_league}",
                 )
             credit_per_match = len([r for r in corner_regions.split(",") if r.strip()])
 
@@ -635,11 +789,12 @@ with tab_slate:
                             flat_unit=flat_unit,
                             bankroll=bankroll,
                             sizing_mode=sizing_mode,
+                            min_model_prob=auto_min_prob,
                         )
                         if not play:
                             report_rows.append({
                                 "Match": f"{h_team} vs {a_team}",
-                                "Result": f"PASS (Exp {pred['mu_total']:.2f}, Src: {c_data['source']})",
+                                "Result": f"PASS (Exp {pred['mu_total']:.2f}, κ̂ {pred['kappa']:.1f}, Src: {c_data['source']})",
                             })
                             continue
 
@@ -667,13 +822,13 @@ with tab_slate:
                             "flat_stake": play["flat_stake"],
                             "conf_stake": play["conf_stake"],
                             "status": "Pending",
-                            "notes": f"Auto ({play['source']}, {hrs_away:.1f}h pre-KO) [{model_tag}] | {ho_auto['worth_short']}",
+                            "notes": f"Auto ({play['source']}, {hrs_away:.1f}h pre-KO) [{model_tag}] | κ̂={pred['kappa']:.1f} | {ho_auto['worth_short']}",
                         })
                         report_rows.append({
                             "Match": f"{h_team} vs {a_team}",
                             "HO Edge": ho_auto["tag"],
                             "HO Worth": ho_auto["worth_short"],
-                            "Result": f"LOG {play['bet_side']} {play['line']} @ {play['odds']:.2f} ({play['model_ev_pct']:+.2f}% EV, {play['source']})",
+                            "Result": f"LOG {play['bet_side']} {play['line']} @ {play['odds']:.2f} ({play['model_ev_pct']:+.2f}% EV, P={play['model_prob']:.1f}%, κ̂={pred['kappa']:.1f})",
                         })
 
                 inserted_cnt = 0
@@ -693,7 +848,7 @@ with tab_slate:
 
             rep = st.session_state["auto_scan_report"].get(selected_league)
             if rep and rep.get("rows"):
-                st.dataframe(pd.DataFrame(rep["rows"]), width="stretch", hide_index=True)
+                render_copyable_table(pd.DataFrame(rep["rows"]))
 
 
 # ============================================================
@@ -753,13 +908,21 @@ with tab_calc:
             m2.metric(f"{home_team} Exp.", f"{pred['mu_home']:.2f}")
             m3.metric(f"{away_team} Exp.", f"{pred['mu_away']:.2f}")
             m4.metric("Implied TG / SUP", f"{pred['TG']:.2f} / {pred['SUP']:+.2f}")
-            m5.metric("Shape (κ)", f"{pred['kappa']:.1f}")
+            m5.metric("Shape (κ̂)", f"{pred['kappa']:.1f}")
 
             st.markdown("**Model Fair Odds Ladder (Compare Directly vs. HKJC Board)**")
             ladder_df = model.fair_odds_ladder(pred["mu_total"], pred["kappa"], lines=(8.5, 9.5, 10.5, 11.5))
-            st.dataframe(ladder_df, width="stretch", hide_index=True)
+            render_copyable_table(
+                ladder_df,
+                formatters={
+                    "Line": _num_fmt(1),
+                    "P(Over) %": _num_fmt(1, suffix="%"),
+                    "Fair Over": _num_fmt(2),
+                    "P(Under) %": _num_fmt(1, suffix="%"),
+                    "Fair Under": _num_fmt(2),
+                },
+            )
 
-            # Last-10 Corner Drivers Profile
             hp = team_stats.get(selected_league, {}).get(home_team, {})
             ap = team_stats.get(selected_league, {}).get(away_team, {})
             if hp and ap:
@@ -784,7 +947,15 @@ with tab_calc:
                         "Failed to Score %": f"{ap['no_goal_rate']*100:.0f}%" if pd.notna(ap.get("no_goal_rate")) else "—",
                     },
                 ])
-                st.dataframe(prof_df, width="stretch", hide_index=True)
+                render_copyable_table(
+                    prof_df,
+                    formatters={
+                        "Corners For/G": _num_fmt(2),
+                        "Corners Ag/G": _num_fmt(2),
+                        "Shots/G": _num_fmt(1),
+                        "Blocked+OffT/G": _num_fmt(1),
+                    },
+                )
 
             st.markdown("---")
             st.markdown("**Check Exact Bookmaker / HKJC Line & Record Bet**")
@@ -975,7 +1146,14 @@ def _render_ledger_section(df_sub: pd.DataFrame, key_prefix: str, empty_msg: str
                     "Conf P/L": round(c_p, 2),
                     "Conf ROI %": round((c_p / c_s) * 100, 1) if c_s > 0 else 0.0,
                 })
-            st.dataframe(pd.DataFrame(tier_rows), width="stretch", hide_index=True)
+            render_copyable_table(
+                pd.DataFrame(tier_rows),
+                formatters={
+                    "Flat P/L": _num_fmt(2, prefix="$", signed=True),
+                    "Conf P/L": _num_fmt(2, prefix="$", signed=True),
+                    "Conf ROI %": _num_fmt(1, suffix="%", signed=True),
+                },
+            )
 
         with c_right:
             st.markdown("**Post-Match Corner Drivers Breakdown**")
@@ -1017,7 +1195,10 @@ def _render_ledger_section(df_sub: pd.DataFrame, key_prefix: str, empty_msg: str
                 _add_driver("Red Card in Match", st_stats["has_red"])
 
             if driver_rows:
-                st.dataframe(pd.DataFrame(driver_rows), width="stretch", hide_index=True)
+                render_copyable_table(
+                    pd.DataFrame(driver_rows),
+                    formatters={"Avg Corners": _num_fmt(2)},
+                )
             else:
                 st.caption("Match stats will populate automatically when bets settle.")
 
@@ -1025,7 +1206,7 @@ def _render_ledger_section(df_sub: pd.DataFrame, key_prefix: str, empty_msg: str
     st.markdown("#### Full Bet Ledger & Tactical Stats Editor")
     st.caption(
         "Filter by date, tick **Del?** to remove mis-inputs in bulk, or edit **Actual Corners**, **Wing Attack L/R %**, "
-        "**Dangerous Attacks**, and **Notes**, then click **Save Table Edits**."
+        "**Dangerous Attacks**, and **Notes**, then click **Save Table Edits**. Open the **Copyable Ledger Table** expander below to copy all headers & rows with `Ctrl+A`."
     )
 
     date_counts = df_sub["match_date"].astype(str).value_counts().sort_index(ascending=False)
@@ -1177,6 +1358,21 @@ def _render_ledger_section(df_sub: pd.DataFrame, key_prefix: str, empty_msg: str
             key=f"dl_btn_{key_prefix}",
         )
 
+    with st.expander("📋 Copyable Ledger Table (Ctrl+A Friendly)", expanded=False):
+        render_copyable_table(
+            view_df[display_cols],
+            formatters={
+                "line": _num_fmt(1),
+                "odds": _num_fmt(2),
+                "model_exp_corners": _num_fmt(2),
+                "model_ev_pct": _num_fmt(2, suffix="%", signed=True),
+                "flat_stake": _num_fmt(2, prefix="$"),
+                "conf_stake": _num_fmt(2, prefix="$"),
+                "flat_pnl": _num_fmt(2, prefix="$", signed=True),
+                "conf_pnl": _num_fmt(2, prefix="$", signed=True),
+            },
+        )
+
 
 with tab_ledger:
     st.subheader("Bet Tracking, Auto-Settlement & Performance Comparison")
@@ -1246,14 +1442,12 @@ with tab_ledger:
         df_auto = df_bets[bet_src == "auto_pinnacle"].copy()
 
         st.markdown("### Book-by-Book Comparison")
-        st.dataframe(
+        render_copyable_table(
             pd.DataFrame([
                 _summarize_book("My HKJC Book (Manual)", df_manual),
                 _summarize_book("Auto Model Book (Pinnacle/EU)", df_auto),
                 _summarize_book("Combined (All Books)", df_bets),
-            ]),
-            width="stretch",
-            hide_index=True,
+            ])
         )
 
         sub_manual, sub_auto, sub_all = st.tabs([
@@ -1304,53 +1498,102 @@ with tab_diag:
         f"**Chronological Validation Splits (Tab 4):** Pre-Train 30% ({mt['pre_n']:,} matches, {mt['pre_date_min']} → {mt['pre_date_max']}) "
         f"for league baseline & κ | Train 50% ({mt['train_n']:,} matches, {mt['train_date_min']} → {mt['train_date_max']}) "
         f"for β / α weights | Holdout 20% ({mt['test_n']:,} unseen future matches, {mt['test_date_min']} → {mt['test_date_max']}). "
-        f"**Live Production Engine:** causal rolling encoding trained on {prod_meta['train_n']:,} matches "
-        f"({prod_meta['train_date_min']} → {prod_meta['train_date_max']}), live anchors from {prod_meta['anchor_n']:,} recent matches."
+        f"**Live Production Engine:** causal **{prod_meta['anchor_mode']}** trained on {prod_meta['train_n']:,} matches "
+        f"({prod_meta['train_date_min']} → {prod_meta['train_date_max']}), live anchors from {prod_meta['anchor_n']:,} recent matches. "
+        "All tables below are plain HTML and copy cleanly with `Ctrl+A`."
     )
 
     st.markdown("**1. Train (50%) vs. Holdout (20%) vs. Combined (70%) Summary**")
-    st.dataframe(bundle["split_summary"], width="stretch", hide_index=True)
-
-    val_scope = st.radio(
-        "Validation Detail Slice",
-        ["Holdout (20% Unseen)", "Combined (70% Train + Holdout)"],
-        horizontal=True,
-        key="tab4_val_scope",
+    render_copyable_table(
+        bundle["split_summary"],
+        formatters={
+            "Actual Avg": _num_fmt(2),
+            "Pred Avg": _num_fmt(2),
+            "Mean Bias": _num_fmt(3, signed=True),
+            "Model MAE": _num_fmt(3),
+            "League-Mean MAE": _num_fmt(3),
+            "RMSE": _num_fmt(3),
+            "O9.5 Brier": _num_fmt(4),
+            "O9.5 Log Loss": _num_fmt(4),
+            "O9.5 AUC": _num_fmt(4),
+        },
     )
-    is_ho = val_scope.startswith("Holdout")
 
-    c_lg, c_cal = st.columns([1.45, 1.0])
-    with c_lg:
-        st.markdown(f"**2. League Performance, Bias & Signal Tier ({val_scope})**")
-        st.dataframe(
-            bundle["league_holdout_summary"] if is_ho else bundle["league_combined_summary"],
-            width="stretch",
-            hide_index=True,
+    st.markdown("**Validation Detail Slice (Tick one or both; both checked = Combined 70%)**")
+    val_key, val_label = _validation_slice_checkboxes("tab4_val")
+
+    if val_key is None:
+        st.info("Select **Train (50%)**, **Holdout (20% Unseen)**, or both to inspect league metrics, calibration, and corner-level win rates.")
+    else:
+        lg_eval_map = {
+            "train": bundle["league_train_summary"],
+            "holdout": bundle["league_holdout_summary"],
+            "combined": bundle["league_combined_summary"],
+        }
+        cal_eval_map = {
+            "train": bundle["calibration_train_95"],
+            "holdout": bundle["calibration_95"],
+            "combined": bundle["calibration_combined_95"],
+        }
+        cl_eval_map = {
+            "train": bundle["corner_level_train"],
+            "holdout": bundle["corner_level_holdout"],
+            "combined": bundle["corner_level_combined"],
+        }
+
+        st.markdown(f"**2. League Performance, Bias & Signal Tier ({val_label})**")
+        render_copyable_table(
+            lg_eval_map[val_key],
+            formatters={
+                "Actual Avg": _num_fmt(2),
+                "Pred Avg": _num_fmt(2),
+                "Mean Bias": _num_fmt(3, signed=True),
+                "Model MAE": _num_fmt(3),
+                "Base MAE": _num_fmt(3),
+                "O9.5 Log Loss": _num_fmt(4),
+                "Corr (r)": _num_fmt(3),
+                "O9.5 AUC": _num_fmt(4),
+            },
         )
-    with c_cal:
-        st.markdown(f"**3. Over 9.5 Calibration ({val_scope})**")
-        st.dataframe(
-            bundle["calibration_95"] if is_ho else bundle["calibration_combined_95"],
-            width="stretch",
-            hide_index=True,
+
+        st.markdown(f"**3. Over 9.5 Calibration ({val_label})**")
+        render_copyable_table(
+            cal_eval_map[val_key],
+            formatters={
+                "Avg Pred %": _num_fmt(1, suffix="%"),
+                "Actual Hit %": _num_fmt(1, suffix="%"),
+                "Gap (Actual - Pred)": _num_fmt(1, suffix="%", signed=True),
+            },
         )
 
-    st.markdown(f"**4. Corner-Level Big (b) / Small (s) Win Rates by League ({val_scope})**")
-    cl_df = bundle["corner_level_holdout"] if is_ho else bundle["corner_level_combined"]
-    lg_filter = st.multiselect(
-        "Filter Leagues",
-        list(LEAGUE_CONFIG.keys()),
-        default=list(LEAGUE_CONFIG.keys()),
-        key="tab4_cl_lg_filter",
-    )
-    st.dataframe(
-        cl_df[cl_df["League"].isin(lg_filter)].reset_index(drop=True),
-        width="stretch",
-        hide_index=True,
-    )
+        st.markdown(f"**4. Corner-Level Big (b) / Small (s) Win Rates by League ({val_label})**")
+        cl_df = cl_eval_map[val_key]
+        lg_filter = st.multiselect(
+            "Filter Leagues",
+            list(LEAGUE_CONFIG.keys()),
+            default=list(LEAGUE_CONFIG.keys()),
+            key="tab4_cl_lg_filter",
+        )
+        render_copyable_table(
+            cl_df[cl_df["League"].isin(lg_filter)].reset_index(drop=True),
+            formatters={"Line": _num_fmt(1)},
+        )
 
     with st.expander("Multi-Line Accuracy (Over 8.5, 9.5, 10.5, 11.5) — Train vs. Holdout"):
-        st.dataframe(bundle["multiline_summary"], width="stretch", hide_index=True)
+        render_copyable_table(
+            bundle["multiline_summary"],
+            formatters={
+                "Line": _num_fmt(1),
+                "Actual Over %": _num_fmt(1, suffix="%"),
+                "Avg Pred Over %": _num_fmt(1, suffix="%"),
+                "Gap %": _num_fmt(1, suffix="%", signed=True),
+                "Brier Score": _num_fmt(4),
+                "Naive Brier": _num_fmt(4),
+                "Log Loss": _num_fmt(4),
+                "Naive Log Loss": _num_fmt(4),
+                "ROC-AUC": _num_fmt(4),
+            },
+        )
 
     st.download_button(
         "Download Full Train + Holdout Predictions (CSV)",
@@ -1361,37 +1604,69 @@ with tab_diag:
     )
 
     st.markdown("---")
-    st.markdown("**5. League Anchors: Pre-Train (30%) vs. Production Recent (550d)**")
-    st.dataframe(bundle["anchor_comparison"], width="stretch", hide_index=True)
+    st.markdown("**5. League Anchors: Pre-Train (30%) vs. Flat 550d vs. Decayed 180d HL (Active Production)**")
+    render_copyable_table(
+        bundle["anchor_comparison"],
+        formatters={
+            "Pre-Train μ (30%)": _num_fmt(2),
+            "Flat 550d μ": _num_fmt(2),
+            "Decayed 180d HL μ": _num_fmt(2),
+            "Shift (Decayed - Pre)": _num_fmt(2, signed=True),
+            "Pre-Train κ": _num_fmt(1),
+            "Flat 550d κ": _num_fmt(1),
+            "Decayed 180d HL κ": _num_fmt(1),
+        },
+    )
 
-    st.markdown("**6. League Corner Summary (Avg/VMR: Full 2023–2026 | Enc. Kappa & Prod Anchor)**")
-    st.dataframe(bundle["league_summary"], width="stretch", hide_index=True)
+    st.markdown("**6. League Corner Summary (Avg/VMR: Full 2023–2026 | Enc. Kappa & Active Prod Anchor)**")
+    render_copyable_table(
+        bundle["league_summary"],
+        formatters={
+            "Avg Corners": _num_fmt(2),
+            "Var/Mean (VMR)": _num_fmt(3),
+            "Enc. Kappa (30%)": _num_fmt(1),
+            "Prod Anchor μ": _num_fmt(2),
+            "Prod Kappa": _num_fmt(1),
+        },
+    )
 
     st.markdown("**Average Corners by Season (Year-by-Year)**")
-    st.dataframe(bundle["season_pivot"], width="stretch", hide_index=True)
+    ssn_cols = [c for c in bundle["season_pivot"].columns if c != "League"]
+    render_copyable_table(
+        bundle["season_pivot"],
+        formatters={c: _num_fmt(2) for c in ssn_cols},
+    )
     with st.expander("Detailed Season-by-Season Matches, Avg Corners & VMR"):
-        st.dataframe(bundle["season_summary"], width="stretch", hide_index=True)
+        render_copyable_table(
+            bundle["season_summary"],
+            formatters={
+                "Avg Corners": _num_fmt(2),
+                "Var/Mean (VMR)": _num_fmt(3),
+            },
+        )
 
-    cb, ca = st.columns(2)
-    with cb:
-        st.markdown("**Mean Equation Weights ($\\log \\lambda$): Validation (30/50) vs. Production (100%)**")
-        st.dataframe(
-            pd.DataFrame({
-                "Feature": ["intercept"] + val_model.mean_features,
-                "Val β (30/50)": np.round(val_model.beta_, 4),
-                "Prod β (100%)": np.round(bundle["prod_model"].beta_, 4),
-            }),
-            width="stretch",
-            hide_index=True,
-        )
-    with ca:
-        st.markdown("**Shape Equation Weights ($\\log \\kappa$): Validation (30/50) vs. Production (100%)**")
-        st.dataframe(
-            pd.DataFrame({
-                "Feature": ["intercept"] + val_model.shape_features,
-                "Val α (30/50)": np.round(val_model.alpha_, 4),
-                "Prod α (100%)": np.round(bundle["prod_model"].alpha_, 4),
-            }),
-            width="stretch",
-            hide_index=True,
-        )
+    st.markdown("**Mean Equation Weights ($\\log \\lambda$): Validation (30/50) vs. Production (100%)**")
+    render_copyable_table(
+        pd.DataFrame({
+            "Feature": ["intercept"] + val_model.mean_features,
+            "Val β (30/50)": np.round(val_model.beta_, 4),
+            "Prod β (100%)": np.round(bundle["prod_model"].beta_, 4),
+        }),
+        formatters={
+            "Val β (30/50)": _num_fmt(4, signed=True),
+            "Prod β (100%)": _num_fmt(4, signed=True),
+        },
+    )
+
+    st.markdown("**Shape Equation Weights ($\\log \\kappa$): Validation (30/50) vs. Production (100%)**")
+    render_copyable_table(
+        pd.DataFrame({
+            "Feature": ["intercept"] + val_model.shape_features,
+            "Val α (30/50)": np.round(val_model.alpha_, 4),
+            "Prod α (100%)": np.round(bundle["prod_model"].alpha_, 4),
+        }),
+        formatters={
+            "Val α (30/50)": _num_fmt(4, signed=True),
+            "Prod α (100%)": _num_fmt(4, signed=True),
+        },
+    )
