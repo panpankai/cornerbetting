@@ -1,0 +1,258 @@
+import os
+import sys
+
+import numpy as np
+import pandas as pd
+
+from db import (
+    _get_supabase_creds,
+    get_logged_auto_match_keys,
+    insert_bets,
+    load_bets,
+    make_match_key,
+    update_bet,
+)
+from model import (
+    HKT_TZ,
+    LEAGUE_CONFIG,
+    evaluate_holdout_play_worth,
+    extract_tg_sup,
+    fetch_all_football_data,
+    fetch_event_corners_odds,
+    fetch_latest_results_fresh,
+    fetch_upcoming_fixtures_and_odds,
+    find_match_result_for_bet,
+    get_team_venue_stats,
+    now_hkt,
+    pick_best_corner_play,
+    train_polyu_bundle,
+)
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    return float(raw) if raw else default
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    return raw in ("1", "true", "yes", "y", "on")
+
+
+def _get_odds_api_key() -> str:
+    env_key = os.environ.get("ODDS_API_KEY", "").strip()
+    if env_key:
+        return env_key
+    try:
+        import streamlit as st
+        return str(st.secrets.get("ODDS_API_KEY", "")).strip()
+    except Exception:
+        return ""
+
+
+def settle_pending_bets(existing_df: pd.DataFrame) -> int:
+    if existing_df.empty:
+        print("[SETTLE] No bets in ledger.")
+        return 0
+    pending = existing_df[existing_df["status"] == "Pending"]
+    if pending.empty:
+        print("[SETTLE] 0 pending bets.")
+        return 0
+
+    leagues_needed = [lg for lg in pending["league"].dropna().unique().tolist() if lg in LEAGUE_CONFIG]
+    results_by_league = {lg: fetch_latest_results_fresh(lg) for lg in leagues_needed}
+
+    settled = 0
+    for _, row in pending.iterrows():
+        res_df = results_by_league.get(row["league"], pd.DataFrame())
+        updates = find_match_result_for_bet(row, res_df)
+        if updates:
+            ok, msg = update_bet(int(row["id"]), updates)
+            if ok:
+                settled += 1
+                print(
+                    f"[SETTLE] #{row['id']} {row['home_team']} vs {row['away_team']} -> "
+                    f"{updates['status']} ({updates['actual_total_corners']} corners)"
+                )
+            else:
+                print(f"[SETTLE] Failed #{row['id']}: {msg}")
+    print(f"[SETTLE] Settled {settled} / {len(pending)} pending bet(s).")
+    return settled
+
+
+def main() -> int:
+    url, key = _get_supabase_creds()
+    if not url or not key:
+        print("[ERROR] Missing SUPABASE_URL / SUPABASE_KEY (check Secrets or env vars).")
+        return 1
+
+    api_key = _get_odds_api_key()
+    if not api_key:
+        print("[ERROR] Missing ODDS_API_KEY.")
+        return 1
+
+    min_ev = _env_float("MIN_EV_PCT", 3.0)
+    min_prob = _env_float("MIN_MODEL_PROB", 0.0)
+    flat_unit = _env_float("FLAT_UNIT", 100.0)
+    bankroll = _env_float("BANKROLL", 2000.0)
+    sizing_mode = os.environ.get("SIZING_MODE", "EV Tiers").strip() or "EV Tiers"
+    regions = os.environ.get("CORNER_REGIONS", "eu").strip() or "eu"
+    win_min_h = _env_float("WIN_MIN_HOURS", 2.0)
+    win_max_h = _env_float("WIN_MAX_HOURS", 26.0)
+    skip_red = _env_bool("SKIP_LOW_SIGNAL_LEAGUES", True)
+    leagues_env = os.environ.get("LEAGUES", "").strip()
+    target_leagues = (
+        [x.strip() for x in leagues_env.split(",") if x.strip() in LEAGUE_CONFIG]
+        if leagues_env
+        else list(LEAGUE_CONFIG.keys())
+    )
+    days_ahead = max(2, int(np.ceil(win_max_h / 24.0)) + 1)
+
+    print(
+        f"[BOOT] {now_hkt().strftime('%Y-%m-%d %H:%M HKT')} | "
+        f"Leagues={target_leagues} | Window={win_min_h:.0f}h-{win_max_h:.0f}h"
+    )
+
+    existing_df, load_err = load_bets()
+    if load_err:
+        print(f"[WARN] {load_err}")
+
+    settled_cnt = settle_pending_bets(existing_df)
+    if settled_cnt > 0:
+        existing_df, _ = load_bets()
+
+    logged_auto_keys = get_logged_auto_match_keys(existing_df)
+
+    # Bypass Streamlit cache decorators when running headless
+    raw_fn = getattr(fetch_all_football_data, "__wrapped__", fetch_all_football_data)
+    train_fn = getattr(train_polyu_bundle, "__wrapped__", train_polyu_bundle)
+
+    raw_df, notes = raw_fn()
+    print("[DATA]", " | ".join(notes))
+    if raw_df.empty:
+        print("[ERROR] Empty historical dataset.")
+        return 1
+
+    bundle = train_fn(raw_df, len(raw_df), str(raw_df["Date"].max()))
+    model = bundle["prod_model"]
+    encoder = bundle["prod_encoder"]
+    team_stats = bundle["team_stats"]
+    league_defaults = bundle["league_defaults"]
+    league_quality = bundle["league_quality"]
+
+    now_local = now_hkt()
+    to_insert = []
+    last_rem = None
+
+    for lg in target_leagues:
+        lg_q = league_quality.get(lg, {})
+        if skip_red and lg_q.get("tier") == "red":
+            print(f"[SKIP] {lg}: {lg_q.get('badge', 'Low-Signal')} (SKIP_LOW_SIGNAL_LEAGUES=true)")
+            continue
+
+        fixtures, meta = fetch_upcoming_fixtures_and_odds(lg, api_key, team_stats, days_ahead=days_ahead)
+        if meta.get("remaining") is not None:
+            last_rem = meta["remaining"]
+        if meta.get("error"):
+            print(f"[ERROR] {lg} fixtures: {meta['error']}")
+            continue
+
+        eligible = []
+        skipped_logged = 0
+        for fx in fixtures:
+            mk = make_match_key(lg, fx["match_date"], fx["home_team"], fx["away_team"])
+            ko_dt = pd.to_datetime(fx["kickoff_hkt"], errors="coerce")
+            if pd.isna(ko_dt):
+                continue
+            if ko_dt.tzinfo is None:
+                ko_dt = ko_dt.tz_localize(HKT_TZ)
+            hrs_away = (ko_dt.to_pydatetime() - now_local).total_seconds() / 3600.0
+            if win_min_h <= hrs_away <= win_max_h:
+                if mk in logged_auto_keys:
+                    skipped_logged += 1
+                else:
+                    eligible.append((fx, mk, hrs_away))
+
+        print(f"[SCAN] {lg}: {len(eligible)} eligible, {skipped_logged} already logged (0 credits)")
+
+        for fx, mk, hrs_away in eligible:
+            h_team, a_team = fx["home_team"], fx["away_team"]
+            c_data, c_meta = fetch_event_corners_odds(lg, fx["event_id"], api_key, regions=regions)
+            if c_meta.get("remaining") is not None:
+                last_rem = c_meta["remaining"]
+            if c_meta.get("error") or not c_data:
+                print(f"  - {h_team} vs {a_team}: {c_meta.get('error') or 'no corner odds'}")
+                continue
+
+            tg, sup = extract_tg_sup(
+                [fx["odds_h"], fx["odds_d"], fx["odds_a"]],
+                [fx["odds_o"], fx["odds_u"]],
+                goal_line=fx["goal_line"],
+            )
+            h_for, h_ag, _, _ = get_team_venue_stats(team_stats, league_defaults, lg, h_team, side="H")
+            a_for, a_ag, _, _ = get_team_venue_stats(team_stats, league_defaults, lg, a_team, side="A")
+            pred = model.predict_fixture(encoder, lg, tg, sup, h_for, h_ag, a_for, a_ag)
+
+            play = pick_best_corner_play(
+                pred["mu_total"],
+                pred["kappa"],
+                c_data["lines"],
+                min_ev_threshold=min_ev,
+                flat_unit=flat_unit,
+                bankroll=bankroll,
+                sizing_mode=sizing_mode,
+                min_model_prob=min_prob,
+            )
+            if not play:
+                print(f"  - {h_team} vs {a_team}: PASS (Exp {pred['mu_total']:.2f}, κ̂ {pred['kappa']:.1f})")
+                continue
+
+            ho_auto = evaluate_holdout_play_worth(
+                bundle, lg, play["line"], play["bet_side"], play["model_prob"] / 100.0
+            )
+            to_insert.append({
+                "bet_source": "auto_pinnacle",
+                "match_key": mk,
+                "match_date": fx["match_date"],
+                "kickoff_hkt": fx["kickoff_hkt"],
+                "league": lg,
+                "home_team": h_team,
+                "away_team": a_team,
+                "bet_side": play["bet_side"],
+                "line": play["line"],
+                "odds": play["odds"],
+                "model_exp_corners": round(pred["mu_total"], 2),
+                "model_prob": play["model_prob"],
+                "model_ev_pct": play["model_ev_pct"],
+                "tg": round(tg, 2),
+                "sup": round(sup, 2),
+                "confidence_tier": play["confidence_tier"],
+                "kelly_pct": play["kelly_pct"],
+                "flat_stake": play["flat_stake"],
+                "conf_stake": play["conf_stake"],
+                "status": "Pending",
+                "notes": (
+                    f"Auto-Cron ({play['source']}, {hrs_away:.1f}h pre-KO) [Prod 100%] | "
+                    f"κ̂={pred['kappa']:.1f} | {ho_auto['worth_short']}"
+                ),
+            })
+            print(
+                f"  + LOG {h_team} vs {a_team}: {play['bet_side']} {play['line']} @ {play['odds']:.2f} "
+                f"({play['model_ev_pct']:+.2f}% EV, P={play['model_prob']:.1f}%, {ho_auto['worth_short']})"
+            )
+
+    if to_insert:
+        cnt, msg = insert_bets(to_insert)
+        print(f"[INSERT] {msg} (count={cnt})")
+    else:
+        print("[INSERT] No new +EV auto bets triggered.")
+
+    if last_rem is not None:
+        print(f"[QUOTA] Odds API credits remaining: {last_rem}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
