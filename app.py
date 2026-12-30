@@ -2050,7 +2050,12 @@ with tab_diag:
             },
         )
 
-    st.markdown("**Mean Equation Weights ($\\log \\lambda$): Validation (30/50) vs. Production (100%)**")
+    st.markdown("**Team-Corner Mean Weights ($\\log \\lambda_H, \\log \\lambda_A \\rightarrow \\lambda_{\\text{tot}} = \\lambda_H + \\lambda_A$): Validation (30/50) vs. Production (100%)**")
+    st.caption(
+        f"Shared 8-param NB model fitted on 2×N stacked HC/AC rows with red-card down-weighting (0.35/0.50), "
+        f"score-state neutralization (Val γ = `{prod_meta.get('gamma_val', 0.0):+.4f}`, "
+        f"Prod γ = `{prod_meta.get('gamma_prod', 0.0):+.4f}`), and causal exposure-weighted opponent adjustment (`[0.80, 1.25]`)."
+    )
     render_copyable_table(
         pd.DataFrame({
             "Feature": ["intercept"] + val_model.mean_features,
@@ -2063,12 +2068,13 @@ with tab_diag:
         },
     )
 
-    st.markdown("**Conditional Dispersion (κ̂) by League — 2-Stage Residual MLE (Capped at 80)**")
+    st.markdown("**Conditional Dispersion (κ̂) by League — 2-Stage Residual MLE (Total κ Capped at 80)**")
     render_copyable_table(
         bundle["cond_kappa_summary"],
         formatters={
             "Val Cond. κ (Train 50%)": _num_fmt(1),
             "Prod Cond. κ (100%)": _num_fmt(1),
+            "Team Cond. κ (Prod)": _num_fmt(1),
             "Val VMR (at μ)": _num_fmt(3),
             "Prod VMR (at μ)": _num_fmt(3),
         },
