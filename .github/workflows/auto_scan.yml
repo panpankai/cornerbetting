@@ -3,7 +3,8 @@ name: Auto Corner Scan & Settle (<400 credits/mo)
 on:
   schedule:
     # Runs 4 days/week (Fri, Sat, Sun, Mon) at 10:00 UTC (18:00 HKT) across ALL 5 leagues.
-    # Budget: ~17.5 runs x 10 fixture credits (~175) + ~160 corner calls ≈ 335 credits/mo (<400 target).
+    # Caches 14-day upcoming fixtures (~175 credits/mo) + settles finished bets;
+    # near-closing corner betting (0.25h-2.5h pre-KO) runs automatically via near_closing_auto_scan.yml (0 extra credits).
     - cron: "0 10 * * 5,6,0,1"
   workflow_dispatch:
 
@@ -48,6 +49,7 @@ jobs:
           WIN_MIN_HOURS: "1.0"
           WIN_MAX_HOURS: "24.0"
           SKIP_LOW_SIGNAL_LEAGUES: "false"
+          SCAN_CORNERS_IN_DAILY_JOB: "false"
           MAX_EVENT_CALLS_PER_RUN: "15"
           MIN_REMAINING_CREDITS: "100"
         run: python auto_scan_job.py

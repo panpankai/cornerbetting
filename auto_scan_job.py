@@ -10,6 +10,7 @@ from db import (
     insert_bets,
     load_bets,
     load_hkjc_prematch_cache,
+    load_scan_snapshot,
     make_match_key,
     save_hkjc_prematch_cache,
     save_scan_snapshot,
@@ -128,6 +129,7 @@ def main() -> int:
     win_min_h = _env_float("WIN_MIN_HOURS", 1.0)
     win_max_h = _env_float("WIN_MAX_HOURS", 25.0)
     skip_red = _env_bool("SKIP_LOW_SIGNAL_LEAGUES", True)
+    scan_corners_in_daily = _env_bool("SCAN_CORNERS_IN_DAILY_JOB", False)
 
     # Hard credit-protection guardrails
     max_event_calls = _env_int("MAX_EVENT_CALLS_PER_RUN", 25)
@@ -146,7 +148,8 @@ def main() -> int:
     now_local = now_hkt()
     run_ts = now_local.strftime("%Y-%m-%d %H:%M HKT")
     print(
-        f"[BOOT] {run_ts} | Leagues={target_leagues} | Window={win_min_h:.0f}h-{win_max_h:.0f}h | "
+        f"[BOOT] {run_ts} | Leagues={target_leagues} | scan_corners={scan_corners_in_daily} | "
+        f"Window={win_min_h:.1f}h-{win_max_h:.1f}h | "
         f"Caps: max_events={max_event_calls}, min_credits={min_remaining_credits}"
     )
 
@@ -206,6 +209,10 @@ def main() -> int:
             continue
 
         fixtures_by_league[lg] = fixtures
+
+        if not scan_corners_in_daily:
+            print(f"[CACHE-ONLY] {lg}: cached {len(fixtures)} upcoming fixture(s) (near-closing scanner handles corner bets).")
+            continue
 
         eligible = []
         skipped_logged = 0
@@ -354,9 +361,24 @@ def main() -> int:
     else:
         print("[INSERT] No new +EV auto bets triggered.")
 
+    # Preserve recent corner_scans from near-closing runs when daily job runs in cache-only mode
+    merged_corner_scans: list[dict] = []
+    cutoff_keep = (now_local.date() - pd.Timedelta(days=7)).strftime("%Y-%m-%d")
+    if not scan_corners_in_daily:
+        prev_snap, _ = load_scan_snapshot()
+        prev_payload = (prev_snap or {}).get("payload")
+        if isinstance(prev_payload, dict) and isinstance(prev_payload.get("corner_scans"), list):
+            for sc in prev_payload["corner_scans"]:
+                if isinstance(sc, dict):
+                    md = str(sc.get("match_date") or "")[:10]
+                    if not md or md >= cutoff_keep:
+                        merged_corner_scans.append(sc)
+    else:
+        merged_corner_scans = snapshot_rows
+
     snapshot_payload = {
         "fixtures_by_league": fixtures_by_league,
-        "corner_scans": snapshot_rows,
+        "corner_scans": merged_corner_scans,
     }
     ok_snap, snap_msg = save_scan_snapshot(run_ts, snapshot_payload, credits_remaining=last_rem)
     print(f"[CACHE] {snap_msg} (ok={ok_snap})")
