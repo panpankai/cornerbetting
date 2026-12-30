@@ -621,13 +621,7 @@ with tab_slate:
     elif dmeta and dmeta.get("error"):
         st.caption(f"Daily cache unavailable ({dmeta['error']}). You can still fetch fixtures live below.")
 
-    if lg_quality.get("tier") == "red":
-        st.error(
-            f"**{selected_league} Caution ({lg_quality.get('badge', 'Low-Signal')}):** "
-            f"Historical validation showed near-zero predictive correlation (`r = {lg_quality.get('corr', 0.0):.3f}`, "
-            f"`O9.5 AUC = {lg_quality.get('auc95', 0.0):.3f}`). Treat raw +EV signals here cautiously."
-        )
-    elif lg_quality.get("tier") == "amber":
+    if lg_quality.get("tier") == "amber":
         st.warning(
             f"**{selected_league} Calibration Note ({lg_quality.get('badge', 'Watch Bias')}):** "
             f"Historical Over 9.5 actual-vs-predicted gap was `{lg_quality.get('gap95_pct', 0.0):+.1f}%`. "
