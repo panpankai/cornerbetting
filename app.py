@@ -29,6 +29,7 @@ from model import (
     fetch_hkjc_corners_beta,
     fetch_latest_results_fresh,
     fetch_upcoming_fixtures_and_odds,
+    find_espn_result_for_bet,
     find_match_result_for_bet,
     get_team_venue_shots,
     get_team_venue_stats,
@@ -1684,8 +1685,8 @@ with tab_ledger:
         settle_clicked = st.button("Check & Auto-Settle Finished Bets (All Books)", type="primary", width="stretch")
     with a2:
         st.caption(
-            "Fetches latest official match results from football-data.co.uk, grades Pending bets across **both** "
-            "My HKJC Book and Auto Model Book, and auto-records HT/FT goals, 0-0 states, shots, and red cards."
+            "Checks **football-data.co.uk** first, then falls back to key-free **ESPN** live match stats for same-day "
+            "auto-settlement (corners, HT/FT goals, shots, SoT, red cards). Grades Pending bets across **both** books."
         )
 
     if settle_clicked:
@@ -1696,12 +1697,14 @@ with tab_ledger:
             if pending.empty:
                 st.info("No Pending bets to settle.")
             else:
-                settled_count = 0
+                settled_fd = 0
+                settled_espn = 0
                 still_pending = 0
                 leagues_needed = pending["league"].dropna().unique().tolist()
                 results_by_league = {}
+                espn_cache = {}
 
-                with st.spinner("Fetching latest match results & corner stats..."):
+                with st.spinner("Fetching latest match results (football-data.co.uk + ESPN fallback)..."):
                     for lg in leagues_needed:
                         if lg in LEAGUE_CONFIG:
                             results_by_league[lg] = fetch_latest_results_fresh(lg)
@@ -1709,24 +1712,33 @@ with tab_ledger:
                     for _, row in pending.iterrows():
                         lg = row["league"]
                         res_df = results_by_league.get(lg, pd.DataFrame())
+                        src_used = "football-data"
                         match_updates = find_match_result_for_bet(row, res_df)
+                        if not match_updates:
+                            match_updates = find_espn_result_for_bet(row, espn_cache=espn_cache)
+                            src_used = "ESPN"
                         if match_updates:
                             ok, _ = update_bet(int(row["id"]), match_updates)
                             if ok:
-                                settled_count += 1
+                                if src_used == "ESPN":
+                                    settled_espn += 1
+                                else:
+                                    settled_fd += 1
                         else:
                             still_pending += 1
 
+                settled_count = settled_fd + settled_espn
                 if settled_count > 0:
                     st.success(
-                        f"Auto-settled {settled_count} bet(s) with full corner & match stats! "
+                        f"Auto-settled {settled_count} bet(s) "
+                        f"({settled_fd} football-data.co.uk, {settled_espn} ESPN same-day fallback)! "
                         f"({still_pending} still pending.)"
                     )
                     st.rerun()
                 else:
                     st.info(
-                        f"0 bets settled ({still_pending} still pending). Note: football-data.co.uk usually updates "
-                        "1–2 days after matchday, or you can enter actual corners manually below."
+                        f"0 bets settled ({still_pending} still pending). Neither football-data.co.uk nor ESPN "
+                        "has completed corner stats for these matches yet — or enter actual corners manually below."
                     )
 
     if df_bets.empty:

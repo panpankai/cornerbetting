@@ -25,11 +25,11 @@ def now_hkt():
 
 
 LEAGUE_CONFIG = {
-    "EPL": {"fd_code": "E0", "odds_key": "soccer_epl"},
-    "La Liga": {"fd_code": "SP1", "odds_key": "soccer_spain_la_liga"},
-    "Serie A": {"fd_code": "I1", "odds_key": "soccer_italy_serie_a"},
-    "Bundesliga": {"fd_code": "D1", "odds_key": "soccer_germany_bundesliga"},
-    "Ligue 1": {"fd_code": "F1", "odds_key": "soccer_france_ligue_one"},
+    "EPL": {"fd_code": "E0", "odds_key": "soccer_epl", "espn_slug": "eng.1"},
+    "La Liga": {"fd_code": "SP1", "odds_key": "soccer_spain_la_liga", "espn_slug": "esp.1"},
+    "Serie A": {"fd_code": "I1", "odds_key": "soccer_italy_serie_a", "espn_slug": "ita.1"},
+    "Bundesliga": {"fd_code": "D1", "odds_key": "soccer_germany_bundesliga", "espn_slug": "ger.1"},
+    "Ligue 1": {"fd_code": "F1", "odds_key": "soccer_france_ligue_one", "espn_slug": "fra.1"},
 }
 
 DEFAULT_SEASONS = ("2324", "2425", "2526", "2627")
@@ -1862,6 +1862,192 @@ def find_match_result_for_bet(bet_row: pd.Series, results_df: pd.DataFrame) -> d
         "away_sot": int(m["AST"]) if pd.notna(m["AST"]) else None,
         "home_red": int(m["HR"]) if pd.notna(m["HR"]) else None,
         "away_red": int(m["AR"]) if pd.notna(m["AR"]) else None,
+    }
+
+
+def _to_opt_int(val) -> int | None:
+    if val is None or val == "":
+        return None
+    try:
+        return int(round(float(str(val).strip())))
+    except (TypeError, ValueError):
+        return None
+
+
+def _espn_team_matches(bet_name: str, espn_name: str) -> bool:
+    """Match a ledger team name against an ESPN team displayName via aliases + fuzzy check."""
+    bk = _clean_name_key(bet_name)
+    ek = _clean_name_key(espn_name)
+    if not bk or not ek:
+        return False
+    b_canon = _clean_name_key(TEAM_NAME_ALIASES.get(bk, bet_name))
+    e_canon = _clean_name_key(TEAM_NAME_ALIASES.get(ek, espn_name))
+    if b_canon == e_canon:
+        return True
+    if difflib.SequenceMatcher(None, b_canon, e_canon).ratio() >= 0.78:
+        return True
+    return False
+
+
+def _espn_stat_map(stat_list) -> dict:
+    out = {}
+    for item in (stat_list or []):
+        if isinstance(item, dict) and item.get("name"):
+            out[str(item["name"])] = item.get("displayValue")
+    return out
+
+
+def find_espn_result_for_bet(bet_row: pd.Series, espn_cache: dict | None = None) -> dict | None:
+    """
+    Key-free same-day fallback settler using ESPN's public soccer scoreboard & summary JSON.
+    Updates within minutes of full-time with corners, FT/HT score, shots, SoT, and red cards.
+    """
+    league = str(bet_row.get("league", "")).strip()
+    cfg = LEAGUE_CONFIG.get(league) or {}
+    slug = cfg.get("espn_slug")
+    if not slug:
+        return None
+
+    bet_dt = pd.to_datetime(bet_row.get("match_date"), errors="coerce")
+    if pd.isna(bet_dt):
+        return None
+
+    cache = espn_cache if espn_cache is not None else {}
+    headers = {"User-Agent": "Mozilla/5.0"}
+    base_url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{slug}"
+
+    target_home = str(bet_row.get("home_team", "")).strip()
+    target_away = str(bet_row.get("away_team", "")).strip()
+
+    # Search -1d, 0d, +1d to absorb HKT vs UTC kickoff date differences
+    candidate_dates = [
+        (bet_dt + pd.Timedelta(days=offset)).strftime("%Y%m%d")
+        for offset in (-1, 0, 1)
+    ]
+
+    matched_event = None
+    matched_comp = None
+    matched_h = None
+    matched_a = None
+
+    for ymd in candidate_dates:
+        ck = (slug, ymd)
+        if ck not in cache:
+            try:
+                r = requests.get(f"{base_url}/scoreboard", params={"dates": ymd}, headers=headers, timeout=12)
+                cache[ck] = r.json().get("events", []) if r.status_code == 200 else []
+            except Exception:
+                cache[ck] = []
+
+        for ev in cache[ck]:
+            comp = (ev.get("competitions") or [{}])[0]
+            st_type = ((comp.get("status") or {}).get("type") or {})
+            st_name = str(st_type.get("name", "")).upper()
+            if not st_type.get("completed") or "POSTPON" in st_name or "CANCEL" in st_name or "ABANDON" in st_name:
+                continue
+            competitors = comp.get("competitors") or []
+            h_comp = next((c for c in competitors if c.get("homeAway") == "home"), None)
+            a_comp = next((c for c in competitors if c.get("homeAway") == "away"), None)
+            if not h_comp or not a_comp:
+                continue
+            h_name = str((h_comp.get("team") or {}).get("displayName", "")).strip()
+            a_name = str((a_comp.get("team") or {}).get("displayName", "")).strip()
+            if _espn_team_matches(target_home, h_name) and _espn_team_matches(target_away, a_name):
+                matched_event = ev
+                matched_comp = comp
+                matched_h = h_comp
+                matched_a = a_comp
+                break
+        if matched_event is not None:
+            break
+
+    if matched_event is None:
+        return None
+
+    h_stats = _espn_stat_map(matched_h.get("statistics"))
+    a_stats = _espn_stat_map(matched_a.get("statistics"))
+    hc = _to_opt_int(h_stats.get("wonCorners"))
+    ac = _to_opt_int(a_stats.get("wonCorners"))
+    fthg = _to_opt_int(matched_h.get("score"))
+    ftag = _to_opt_int(matched_a.get("score"))
+    h_shots = _to_opt_int(h_stats.get("totalShots"))
+    a_shots = _to_opt_int(a_stats.get("totalShots"))
+    h_sot = _to_opt_int(h_stats.get("shotsOnTarget"))
+    a_sot = _to_opt_int(a_stats.get("shotsOnTarget"))
+    h_red = _to_opt_int(h_stats.get("redCards"))
+    a_red = _to_opt_int(a_stats.get("redCards"))
+    hthg = None
+    htag = None
+
+    # Fetch single-match summary to fill HT score, red cards, and confirm corners if absent on scoreboard
+    ev_id = matched_event.get("id")
+    if ev_id:
+        try:
+            sr = requests.get(f"{base_url}/summary", params={"event": str(ev_id)}, headers=headers, timeout=12)
+            if sr.status_code == 200:
+                sdata = sr.json()
+                for tb in ((sdata.get("boxscore") or {}).get("teams") or []):
+                    tmap = _espn_stat_map(tb.get("statistics"))
+                    if tb.get("homeAway") == "home":
+                        if hc is None:
+                            hc = _to_opt_int(tmap.get("wonCorners"))
+                        if h_shots is None:
+                            h_shots = _to_opt_int(tmap.get("totalShots"))
+                        if h_sot is None:
+                            h_sot = _to_opt_int(tmap.get("shotsOnTarget"))
+                        if h_red is None:
+                            h_red = _to_opt_int(tmap.get("redCards"))
+                    elif tb.get("homeAway") == "away":
+                        if ac is None:
+                            ac = _to_opt_int(tmap.get("wonCorners"))
+                        if a_shots is None:
+                            a_shots = _to_opt_int(tmap.get("totalShots"))
+                        if a_sot is None:
+                            a_sot = _to_opt_int(tmap.get("shotsOnTarget"))
+                        if a_red is None:
+                            a_red = _to_opt_int(tmap.get("redCards"))
+
+                hcomp = ((sdata.get("header") or {}).get("competitions") or [{}])[0]
+                for c in (hcomp.get("competitors") or []):
+                    lscores = c.get("linescores") or []
+                    if lscores and isinstance(lscores[0], dict):
+                        ht_val = _to_opt_int(lscores[0].get("displayValue"))
+                        if c.get("homeAway") == "home":
+                            hthg = ht_val
+                        elif c.get("homeAway") == "away":
+                            htag = ht_val
+        except Exception:
+            pass
+
+    if hc is None or ac is None:
+        return None
+
+    tot_c = hc + ac
+    grade = grade_bet_outcome(
+        bet_side=str(bet_row["bet_side"]),
+        line=float(bet_row["line"]),
+        actual_total_corners=tot_c,
+        odds=float(bet_row["odds"]),
+        flat_stake=float(bet_row["flat_stake"] or 0.0),
+        conf_stake=float(bet_row["conf_stake"] or 0.0),
+    )
+
+    return {
+        **grade,
+        "actual_home_corners": hc,
+        "actual_away_corners": ac,
+        "actual_total_corners": tot_c,
+        "ht_score": f"{hthg}-{htag}" if (hthg is not None and htag is not None) else None,
+        "ft_score": f"{fthg}-{ftag}" if (fthg is not None and ftag is not None) else None,
+        "ht_no_goal": bool(hthg == 0 and htag == 0) if (hthg is not None and htag is not None) else None,
+        "ft_no_goal": bool(fthg == 0 and ftag == 0) if (fthg is not None and ftag is not None) else None,
+        "any_team_no_goal": bool(fthg == 0 or ftag == 0) if (fthg is not None and ftag is not None) else None,
+        "home_shots": h_shots,
+        "away_shots": a_shots,
+        "home_sot": h_sot,
+        "away_sot": a_sot,
+        "home_red": h_red,
+        "away_red": a_red,
     }
 
 

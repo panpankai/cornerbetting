@@ -22,6 +22,7 @@ from model import (
     fetch_event_corners_odds,
     fetch_latest_results_fresh,
     fetch_upcoming_fixtures_and_odds,
+    find_espn_result_for_bet,
     find_match_result_for_bet,
     get_team_venue_shots,
     get_team_venue_stats,
@@ -79,21 +80,26 @@ def settle_pending_bets(existing_df: pd.DataFrame) -> int:
 
     leagues_needed = [lg for lg in pending["league"].dropna().unique().tolist() if lg in LEAGUE_CONFIG]
     results_by_league = {lg: fetch_latest_results_fresh(lg) for lg in leagues_needed}
+    espn_cache = {}
 
     settled = 0
     for _, row in pending.iterrows():
         res_df = results_by_league.get(row["league"], pd.DataFrame())
+        src = "football-data"
         updates = find_match_result_for_bet(row, res_df)
+        if not updates:
+            updates = find_espn_result_for_bet(row, espn_cache=espn_cache)
+            src = "ESPN"
         if updates:
             ok, msg = update_bet(int(row["id"]), updates)
             if ok:
                 settled += 1
                 print(
-                    f"[SETTLE] #{row['id']} {row['home_team']} vs {row['away_team']} -> "
+                    f"[SETTLE:{src}] #{row['id']} {row['home_team']} vs {row['away_team']} -> "
                     f"{updates['status']} ({updates['actual_total_corners']} corners)"
                 )
             else:
-                print(f"[SETTLE] Failed #{row['id']}: {msg}")
+                print(f"[SETTLE:{src}] Failed #{row['id']}: {msg}")
     print(f"[SETTLE] Settled {settled} / {len(pending)} pending bet(s).")
     return settled
 
