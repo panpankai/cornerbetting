@@ -135,7 +135,9 @@ def main() -> int:
         if leagues_env
         else list(LEAGUE_CONFIG.keys())
     )
-    days_ahead = max(2, int(np.ceil(win_max_h / 24.0)) + 1)
+    # Cache up to 14 days of upcoming fixtures for Tab 1 (0 extra API credits — Odds API returns all
+    # upcoming events in the same 2-credit call), while corner-odds scans still enforce WIN_MIN/MAX_HOURS.
+    days_ahead = max(14, int(np.ceil(win_max_h / 24.0)) + 1)
 
     now_local = now_hkt()
     run_ts = now_local.strftime("%Y-%m-%d %H:%M HKT")
