@@ -125,11 +125,14 @@ TEAM_NAME_ALIASES = {
     "us cremonese": "Cremonese",
     # Bundesliga
     "bayern munich": "Bayern Munich",
+    "fc bayern munich": "Bayern Munich",
     "fc bayern munchen": "Bayern Munich",
     "borussia dortmund": "Dortmund",
     "bayer leverkusen": "Leverkusen",
+    "bayer 04 leverkusen": "Leverkusen",
     "eintracht frankfurt": "Ein Frankfurt",
     "borussia monchengladbach": "M'gladbach",
+    "borussia m gladbach": "M'gladbach",
     "vfb stuttgart": "Stuttgart",
     "vfl wolfsburg": "Wolfsburg",
     "1 fsv mainz 05": "Mainz",
@@ -148,8 +151,10 @@ TEAM_NAME_ALIASES = {
     "vfl bochum": "Bochum",
     "holstein kiel": "Holstein Kiel",
     "1 fc koln": "FC Koln",
+    "fc koln": "FC Koln",
     "fc cologne": "FC Koln",
     "hamburger sv": "Hamburg",
+    "hamburg": "Hamburg",
     "sv elversberg": "Elversberg",
     "fortuna dusseldorf": "Dusseldorf",
     "fc schalke 04": "Schalke 04",
@@ -1021,7 +1026,7 @@ def add_rolling_team_features(
     long_df["_s_ag_base_m"] = long_df["lg_s_ag_base"].where(long_df["s_ag"].notna())
 
     # Strictly prior overall EWMAs + matched baseline EWMAs -> dimensionless schedule- & regime-free multipliers
-    grp = long_df.groupby("team")
+    grp = long_df.groupby(["league", "team"])
     ov_for = grp["c_for"].transform(lambda s: s.shift(1).ewm(halflife=ewm_halflife_ov, min_periods=1, ignore_na=True).mean())
     ov_ag = grp["c_ag"].transform(lambda s: s.shift(1).ewm(halflife=ewm_halflife_ov, min_periods=1, ignore_na=True).mean())
     ov_s_for = grp["s_for"].transform(lambda s: s.shift(1).ewm(halflife=ewm_halflife_ov, min_periods=1, ignore_na=True).mean())
@@ -1034,7 +1039,7 @@ def add_rolling_team_features(
     long_df["prior_games"] = grp.cumcount()
 
     # Strictly prior venue EWMAs + matched venue baseline EWMAs
-    vgrp = long_df.groupby(["team", "side"])
+    vgrp = long_df.groupby(["league", "team", "side"])
     v_for = vgrp["c_for"].transform(lambda s: s.shift(1).ewm(halflife=ewm_halflife_v, min_periods=1, ignore_na=True).mean())
     v_ag = vgrp["c_ag"].transform(lambda s: s.shift(1).ewm(halflife=ewm_halflife_v, min_periods=1, ignore_na=True).mean())
     v_s_for = vgrp["s_for"].transform(lambda s: s.shift(1).ewm(halflife=ewm_halflife_v, min_periods=1, ignore_na=True).mean())
@@ -2047,8 +2052,10 @@ def _espn_team_matches(bet_name: str, espn_name: str) -> bool:
     ek = _clean_name_key(espn_name)
     if not bk or not ek:
         return False
-    b_canon = _clean_name_key(TEAM_NAME_ALIASES.get(bk, bet_name))
-    e_canon = _clean_name_key(TEAM_NAME_ALIASES.get(ek, espn_name))
+    b_alias = TEAM_NAME_ALIASES.get(bk) or TEAM_NAME_ALIASES.get(_strip_club_tokens(bk)) or bet_name
+    e_alias = TEAM_NAME_ALIASES.get(ek) or TEAM_NAME_ALIASES.get(_strip_club_tokens(ek)) or espn_name
+    b_canon = _clean_name_key(b_alias)
+    e_canon = _clean_name_key(e_alias)
     if b_canon == e_canon:
         return True
     b_core = _strip_club_tokens(b_canon)
