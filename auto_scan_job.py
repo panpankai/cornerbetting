@@ -263,8 +263,11 @@ def main() -> int:
                 "away_team": a_team,
                 "tg": round(tg, 2),
                 "sup": round(sup, 2),
+                "mu_home": round(pred["mu_home"], 2),
+                "mu_away": round(pred["mu_away"], 2),
                 "mu_total": round(pred["mu_total"], 2),
                 "kappa": round(pred["kappa"], 2),
+                "kappa_team": round(pred.get("kappa_team", 12.0), 2),
                 "odds_h": fx.get("odds_h"),
                 "odds_d": fx.get("odds_d"),
                 "odds_a": fx.get("odds_a"),
@@ -332,8 +335,8 @@ def main() -> int:
                 "conf_stake": play["conf_stake"],
                 "status": "Pending",
                 "notes": (
-                    f"Auto-Cron ({play['source']}, {hrs_away:.1f}h pre-KO) [Prod 100%] | "
-                    f"κ̂={pred['kappa']:.1f} | {ho_auto['worth_short']}"
+                    f"Auto-Cron ({play['source']}, {hrs_away:.1f}h pre-KO) [Prod HC+AC] | "
+                    f"H {pred['mu_home']:.2f}/A {pred['mu_away']:.2f} | κ̂={pred['kappa']:.1f} | {ho_auto['worth_short']}"
                 ),
             })
             print(

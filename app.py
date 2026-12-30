@@ -1,5 +1,6 @@
 import html
 import math
+import re
 
 import numpy as np
 import pandas as pd
@@ -23,6 +24,7 @@ from ht_ft import (
     fetch_espn_scoreboard_events,
     load_ht_ft_stats,
     neutral_remaining_baseline,
+    neutral_team_remaining_baselines,
     upsert_ht_hkjc_snapshot,
 )
 from model import (
@@ -380,7 +382,7 @@ model_mode = st.sidebar.radio(
     ),
 )
 use_prod_model = model_mode.startswith("Production")
-model_tag = "Prod 100%" if use_prod_model else "Val 50%"
+model_tag = "Prod HC+AC" if use_prod_model else "Val HC+AC"
 
 st.sidebar.subheader("Staking & Confidence Settings")
 flat_unit = st.sidebar.number_input("Even (Flat) Bet Size ($)", min_value=10.0, max_value=10000.0, value=100.0, step=10.0)
@@ -766,7 +768,7 @@ with tab_slate:
                     "flat_stake": staking["flat_stake"],
                     "conf_stake": staking["conf_stake"],
                     "status": "Pending",
-                    "notes": f"HKJC Slate ({fx['odds_source']}) [{model_tag}] | {ho_info['worth_short']}",
+                    "notes": f"HKJC Slate ({fx['odds_source']}) [{model_tag}] | H {pred['mu_home']:.2f}/A {pred['mu_away']:.2f} | {ho_info['worth_short']}",
                 })
 
         df_slate = pd.DataFrame(slate_rows)
@@ -1100,7 +1102,7 @@ with tab_slate:
                             "flat_stake": play["flat_stake"],
                             "conf_stake": play["conf_stake"],
                             "status": "Pending",
-                            "notes": f"Auto ({play['source']}, {hrs_away:.1f}h pre-KO) [{model_tag}] | κ̂={pred['kappa']:.1f} | {ho_auto['worth_short']}",
+                            "notes": f"Auto ({play['source']}, {hrs_away:.1f}h pre-KO) [{model_tag}] | H {pred['mu_home']:.2f}/A {pred['mu_away']:.2f} | κ̂={pred['kappa']:.1f} | {ho_auto['worth_short']}",
                         })
                         report_rows.append({
                             "Match": f"{h_team} vs {a_team}",
@@ -1303,7 +1305,7 @@ with tab_slate:
                     rec_conf = staking["conf_stake"] if staking["is_play"] else 0.0
                     rec_date_str = bet_date.strftime("%Y-%m-%d")
                     base_note = notes_input.strip() if notes_input else ""
-                    full_note = f"{base_note} [{model_tag}] | {ho_calc['worth_short']}".strip()
+                    full_note = f"{base_note} [{model_tag}] | H {pred['mu_home']:.2f}/A {pred['mu_away']:.2f} | {ho_calc['worth_short']}".strip()
                     rec = {
                         "bet_source": "manual_hkjc",
                         "match_key": make_match_key(selected_league, rec_date_str, home_team, away_team),
@@ -1607,7 +1609,7 @@ def _render_ledger_section(df_sub: pd.DataFrame, key_prefix: str, empty_msg: str
     ]
     disabled_cols = ["id"] + (["bet_source"] if show_source else []) + [
         "match_date", "league", "home_team", "away_team",
-        "bet_side", "line", "odds", "model_exp_corners", "model_ev_pct",
+        "model_exp_corners", "model_ev_pct",
         "confidence_tier", "flat_stake", "conf_stake", "flat_pnl", "conf_pnl",
     ]
 
@@ -1642,12 +1644,12 @@ def _render_ledger_section(df_sub: pd.DataFrame, key_prefix: str, empty_msg: str
         return
 
     select_all_del = st.checkbox(
-        "Check all shown for delete",
+        "Check all shown (for Rescore / Delete)",
         value=False,
         key=f"sel_all_del_{key_prefix}_{date_choice}",
     )
     edit_df = view_df[display_cols].copy().reset_index(drop=True)
-    edit_df.insert(0, "Del?", bool(select_all_del))
+    edit_df.insert(0, "Sel?", bool(select_all_del))
 
     edited = st.data_editor(
         edit_df,
@@ -1655,8 +1657,11 @@ def _render_ledger_section(df_sub: pd.DataFrame, key_prefix: str, empty_msg: str
         hide_index=True,
         disabled=disabled_cols,
         column_config={
-            "Del?": st.column_config.CheckboxColumn("Del?", default=False),
+            "Sel?": st.column_config.CheckboxColumn("Sel?", default=False),
             "bet_source": st.column_config.TextColumn("Book"),
+            "bet_side": st.column_config.SelectboxColumn("Side", options=["Over", "Under"]),
+            "line": st.column_config.NumberColumn("Line", min_value=5.5, max_value=16.5, step=0.5, format="%.1f"),
+            "odds": st.column_config.NumberColumn("Odds", min_value=1.01, max_value=20.0, step=0.01, format="%.2f"),
             "status": st.column_config.SelectboxColumn("Status", options=["Pending", "Win", "Loss", "Push", "Void"]),
             "actual_total_corners": st.column_config.NumberColumn("Actual Corners", step=1),
             "home_wing_lr": st.column_config.TextColumn("Home Wing L/R"),
@@ -1667,12 +1672,14 @@ def _render_ledger_section(df_sub: pd.DataFrame, key_prefix: str, empty_msg: str
         key=f"bet_ledger_editor_{key_prefix}_{date_choice}_{int(select_all_del)}",
     )
 
-    checked_ids = edited.loc[edited["Del?"].fillna(False).astype(bool), "id"].tolist()
+    checked_mask = edited["Sel?"].fillna(False).astype(bool)
+    checked_ids = edited.loc[checked_mask, "id"].tolist()
 
-    b_save, b_del, b_dl = st.columns([1.8, 2.6, 1.6])
+    b_save, b_rescore, b_del, b_dl = st.columns([1.6, 2.0, 2.2, 1.2])
     with b_save:
         if st.button("Save Table Edits", type="primary", width="stretch", key=f"save_edits_{key_prefix}"):
             editable_fields = [
+                "bet_side", "line", "odds",
                 "status", "actual_total_corners", "ht_score", "ft_score",
                 "home_shots", "away_shots", "home_wing_lr", "away_wing_lr",
                 "home_dangerous_attacks", "away_dangerous_attacks", "notes",
@@ -1692,11 +1699,12 @@ def _render_ledger_section(df_sub: pd.DataFrame, key_prefix: str, empty_msg: str
                 if changes:
                     f_stk = float(curr["flat_stake"] or 0.0)
                     c_stk = float(curr["conf_stake"] or 0.0)
-                    if "actual_total_corners" in changes and pd.notna(changes["actual_total_corners"]):
+                    regrade_trigger = any(k in changes for k in ("actual_total_corners", "bet_side", "line", "odds"))
+                    if regrade_trigger and pd.notna(curr["actual_total_corners"]) and pd.notna(curr["line"]) and pd.notna(curr["odds"]):
                         grade = grade_bet_outcome(
                             str(curr["bet_side"]),
                             float(curr["line"]),
-                            int(changes["actual_total_corners"]),
+                            int(curr["actual_total_corners"]),
                             float(curr["odds"]),
                             f_stk,
                             c_stk,
@@ -1729,6 +1737,89 @@ def _render_ledger_section(df_sub: pd.DataFrame, key_prefix: str, empty_msg: str
             else:
                 st.info("No changes detected.")
 
+    with b_rescore:
+        if checked_ids:
+            if st.button(
+                f"🔄 Rescore Checked ({len(checked_ids)})",
+                width="stretch",
+                help=(
+                    f"Recomputes model_exp_corners, model_prob, model_ev_pct, confidence_tier & conf_stake "
+                    f"with active [{model_tag}] (saving any line/odds edits too)."
+                ),
+                key=f"rescore_btn_{key_prefix}",
+            ):
+                orig_by_id = {int(r["id"]): r for _, r in view_df.iterrows()}
+                rescored_cnt = 0
+                for _, curr in edited[checked_mask].iterrows():
+                    bid = int(curr["id"])
+                    orig_r = orig_by_id.get(bid, curr)
+                    lg_r = str(curr["league"])
+                    h_r = str(curr["home_team"])
+                    a_r = str(curr["away_team"])
+                    side_r = str(curr["bet_side"])
+                    if pd.isna(curr["line"]) or pd.isna(curr["odds"]) or float(curr["odds"]) <= 1.01:
+                        st.warning(f"Skipped bet id {bid}: invalid line or odds.")
+                        continue
+                    ln_r = float(curr["line"])
+                    odds_r = float(curr["odds"])
+                    tg_raw = orig_r.get("tg", np.nan)
+                    sup_raw = orig_r.get("sup", np.nan)
+                    tg_r = float(tg_raw) if pd.notna(tg_raw) else 2.65
+                    sup_r = float(sup_raw) if pd.notna(sup_raw) else 0.0
+
+                    hf, ha, _, _ = get_team_venue_stats(team_stats, league_defaults, lg_r, h_r, side="H")
+                    af, aa, _, _ = get_team_venue_stats(team_stats, league_defaults, lg_r, a_r, side="A")
+                    hsf, hsa = get_team_venue_shots(team_stats, league_defaults, lg_r, h_r, side="H")
+                    asf, asa = get_team_venue_shots(team_stats, league_defaults, lg_r, a_r, side="A")
+                    pr = model.predict_fixture(
+                        encoder, lg_r, tg_r, sup_r, hf, ha, af, aa,
+                        home_shots_for=hsf, home_shots_ag=hsa,
+                        away_shots_for=asf, away_shots_ag=asa,
+                        league_defaults=league_defaults,
+                    )
+                    p_o, p_u, p_push = model.prob_ou(pr["mu_total"], pr["kappa"], ln_r)
+                    sel_p = p_o if side_r == "Over" else p_u
+                    ev_new = calculate_ev(sel_p, odds_r, p_push)
+                    f_stk = float(curr["flat_stake"]) if pd.notna(curr["flat_stake"]) and float(curr["flat_stake"]) > 0 else float(flat_unit)
+                    stk = calculate_staking(
+                        sel_p, odds_r, ev_new, push_prob=p_push,
+                        flat_unit=f_stk, bankroll=bankroll,
+                        sizing_mode=sizing_mode, min_ev_threshold=min_ev_threshold,
+                    )
+                    base_n = re.sub(r"(?:\s*\|\s*)?\[Rescored[^\]]*\]", "", str(curr.get("notes") or "")).strip()
+                    new_note = (
+                        f"{base_n} | [Rescored {model_tag} H {pr['mu_home']:.2f}/A {pr['mu_away']:.2f}]"
+                        if base_n
+                        else f"[Rescored {model_tag} H {pr['mu_home']:.2f}/A {pr['mu_away']:.2f}]"
+                    )
+                    upd = {
+                        "bet_side": side_r,
+                        "line": ln_r,
+                        "odds": odds_r,
+                        "model_exp_corners": round(pr["mu_total"], 2),
+                        "model_prob": round(sel_p * 100.0, 1),
+                        "model_ev_pct": round(ev_new, 2),
+                        "confidence_tier": stk["confidence_tier"],
+                        "kelly_pct": stk["kelly_pct"],
+                        "conf_stake": stk["conf_stake"],
+                        "notes": new_note,
+                    }
+                    if pd.notna(curr["actual_total_corners"]):
+                        grade = grade_bet_outcome(
+                            side_r, ln_r, int(curr["actual_total_corners"]), odds_r, f_stk, stk["conf_stake"]
+                        )
+                        upd.update(grade)
+                    ok, err_msg = update_bet(bid, upd)
+                    if ok:
+                        rescored_cnt += 1
+                    else:
+                        st.error(err_msg)
+                if rescored_cnt > 0:
+                    st.success(f"Rescored {rescored_cnt} bet(s) using [{model_tag}].")
+                    st.rerun()
+        else:
+            st.caption("Tick **Sel?** to rescore or delete rows.")
+
     with b_del:
         if checked_ids:
             confirm_del = st.checkbox(
@@ -1749,7 +1840,7 @@ def _render_ledger_section(df_sub: pd.DataFrame, key_prefix: str, empty_msg: str
                 else:
                     st.error(msg)
         else:
-            st.caption("Tick **Del?** checkboxes in the table to remove mis-inputs.")
+            st.caption("Edit `line`/`odds` directly above, then click **Save** or **Rescore**.")
 
     with b_dl:
         st.download_button(
@@ -2199,7 +2290,7 @@ with tab_ht:
             (fx for fx in cached_fx_list if fx.get("home_team") == h_tm and fx.get("away_team") == a_tm),
             None,
         )
-        pre_mu = pre_sup = pre_kap = pre_tg = pre_corner_line = None
+        pre_mu = pre_mu_h = pre_mu_a = pre_sup = pre_kap = pre_kap_tm = pre_tg = pre_corner_line = None
         anchor_src = None
         if fx_hit:
             pre_tg, pre_sup = extract_tg_sup(
@@ -2217,8 +2308,11 @@ with tab_ht:
                 league_defaults=league_defaults,
             )
             pre_mu = round(pm["mu_total"], 2)
+            pre_mu_h = round(pm["mu_home"], 2)
+            pre_mu_a = round(pm["mu_away"], 2)
             pre_sup = round(pre_sup, 2)
             pre_kap = round(pm["kappa"], 2)
+            pre_kap_tm = round(pm.get("kappa_team", 12.0), 2)
             pre_tg = round(pre_tg, 2)
             anchor_src = "daily_cache"
             for sc in st.session_state.get("daily_corner_scans", []):
@@ -2233,8 +2327,11 @@ with tab_ht:
                 if isinstance(sc, dict) and sc.get("home_team") == h_tm and sc.get("away_team") == a_tm:
                     if sc.get("mu_total") is not None:
                         pre_mu = round(float(sc["mu_total"]), 2)
+                        pre_mu_h = round(float(sc["mu_home"]), 2) if sc.get("mu_home") is not None else None
+                        pre_mu_a = round(float(sc["mu_away"]), 2) if sc.get("mu_away") is not None else None
                         pre_sup = round(float(sc["sup"]), 2) if sc.get("sup") is not None else None
                         pre_kap = round(float(sc["kappa"]), 2) if sc.get("kappa") is not None else None
+                        pre_kap_tm = round(float(sc["kappa_team"]), 2) if sc.get("kappa_team") is not None else None
                         pre_tg = round(float(sc["tg"]), 2) if sc.get("tg") is not None else None
                         anchor_src = "daily_cache"
                         bp = sc.get("best_play") or {}
@@ -2255,9 +2352,10 @@ with tab_ht:
             st.write(f"- {fl}")
 
         # Neutral Remaining-Time Baseline (aligned with HKJC Full-Time Match Total Corner lines)
+        ht_lg_info = bundle["league_info"].get(ht_league, lg_info)
         f_2h_lg, _ = compute_empirical_2h_share(df_ht, league=ht_league, min_rows=50) if not df_ht.empty else (0.55, 0)
-        mu_for_base = pre_mu if pre_mu is not None else float(lg_info.get("prod_mu", 9.8))
-        kap_for_base = pre_kap if pre_kap is not None else float(lg_info.get("prod_kappa", 55.0))
+        mu_for_base = pre_mu if pre_mu is not None else float(ht_lg_info.get("prod_mu", 9.8))
+        kap_for_base = pre_kap if pre_kap is not None else float(ht_lg_info.get("prod_kappa", 55.0))
         ht_hc_val = active_rec.get("ht_home_corners")
         ht_ac_val = active_rec.get("ht_away_corners")
         c_1h_known = (
@@ -2298,6 +2396,35 @@ with tab_ht:
             }
             default_hk_line = 9.5
         render_copyable_table(neutral["ladder"], formatters=ht_ladder_fmt)
+
+        if pre_mu_h is not None and pre_mu_a is not None:
+            kap_tm_use = pre_kap_tm if pre_kap_tm is not None else float(ht_lg_info.get("prod_team_kappa", 12.0))
+            tm_neutral_df = neutral_team_remaining_baselines(
+                h_tm,
+                a_tm,
+                pre_mu_h,
+                pre_mu_a,
+                kap_tm_use,
+                f_2h=f_2h_lg,
+                ht_home_corners=ht_hc_val,
+                ht_away_corners=ht_ac_val,
+            )
+            st.caption(
+                f"**Calibrated Team-Corner Neutral Baseline (HC+AC Model, κ_team = {kap_tm_use:.1f}):** "
+                "Reference for optional HKJC Team Corner Hi/Lo snapshots below."
+            )
+            render_copyable_table(
+                tm_neutral_df,
+                formatters={
+                    "Pre μ": _num_fmt(2),
+                    "2H Exp (λ_2H)": _num_fmt(2),
+                    "FT Neutral Exp": _num_fmt(2),
+                    "Ref Line": _num_fmt(1),
+                    "P(Over) %": _num_fmt(1, suffix="%"),
+                    "Fair Over": _num_fmt(2),
+                    "Fair Under": _num_fmt(2),
+                },
+            )
 
         st.markdown("#### Log Real Live HKJC Odds (Manual Snapshot)")
         k1, k2, k3, k4, k5 = st.columns(5)

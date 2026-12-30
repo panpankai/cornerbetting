@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import math
 import re
 
@@ -686,6 +688,52 @@ def neutral_remaining_baseline(
         "expected_ft_total": exp_ft,
         "ladder": ladder,
     }
+
+
+def neutral_team_remaining_baselines(
+    home_team: str,
+    away_team: str,
+    pre_mu_home: float,
+    pre_mu_away: float,
+    pre_kappa_team: float,
+    f_2h: float = DEFAULT_EMPIRICAL_2H_SHARE,
+    ht_home_corners: int | None = None,
+    ht_away_corners: int | None = None,
+) -> pd.DataFrame:
+    """
+    Calibrated Home & Away 2H/FT team-corner neutral baseline table powered by the separate HC/AC model
+    (`mu_home`, `mu_away`, `kappa_team`). Useful reference when logging live HKJC Team Corner snapshots.
+    """
+    rows = []
+    kap_rem = max(4.0, float(pre_kappa_team) * float(f_2h))
+    for side_lbl, tm_nm, pre_mu, c_1h in (
+        ("Home", home_team, pre_mu_home, ht_home_corners),
+        ("Away", away_team, pre_mu_away, ht_away_corners),
+    ):
+        lam_2h = max(0.3, float(pre_mu) * float(f_2h))
+        if c_1h is not None:
+            c1 = max(0, int(c_1h))
+            ft_exp = c1 + lam_2h
+            near_2h = max(0.5, math.floor(lam_2h) + 0.5)
+            near_ft = c1 + near_2h
+        else:
+            c1 = None
+            ft_exp = None
+            near_2h = max(0.5, math.floor(lam_2h) + 0.5)
+            near_ft = near_2h
+        po, pu, _, fo, fu = PolyUNegBinCornerModel.fair_odds_for_line(lam_2h, kap_rem, near_2h)
+        rows.append({
+            "Team": f"{tm_nm} ({side_lbl[0]})",
+            "Pre μ": round(float(pre_mu), 2),
+            "1H Actual": c1 if c1 is not None else "—",
+            "2H Exp (λ_2H)": round(lam_2h, 2),
+            "FT Neutral Exp": round(ft_exp, 2) if ft_exp is not None else "—",
+            "Ref Line": near_ft,
+            "P(Over) %": round(po * 100.0, 1),
+            "Fair Over": round(fo, 2) if pd.notna(fo) else np.nan,
+            "Fair Under": round(fu, 2) if pd.notna(fu) else np.nan,
+        })
+    return pd.DataFrame(rows)
 
 
 def build_ht_context_flags(rec: dict, pre_sup: float | None, pre_mu: float | None) -> list[str]:

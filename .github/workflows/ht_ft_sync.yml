@@ -14,6 +14,10 @@ on:
         description: "Max matches to fetch per run"
         required: false
         default: "120"
+      refresh_eval_anchors:
+        description: "Refresh historical eval_walk_forward pre_match_mu anchors after a model upgrade (true/false)"
+        required: false
+        default: "false"
 
 permissions:
   contents: read
@@ -49,5 +53,6 @@ jobs:
           HT_LEAGUES: "Bundesliga,La Liga,Serie A,EPL"
           BACKFILL_DAYS_BACK: ${{ github.event.inputs.days_back || '3' }}
           MAX_MATCHES_PER_RUN: ${{ github.event.inputs.max_matches || '120' }}
+          REFRESH_EVAL_ANCHORS: ${{ github.event.inputs.refresh_eval_anchors || 'false' }}
           ESPN_SLEEP_SEC: "0.30"
         run: python backfill_ht_ft.py

@@ -1502,7 +1502,8 @@ def _evaluate_split(
     lines=(8.5, 9.5, 10.5, 11.5),
 ):
     """Score a Train or Holdout split across MAE, Bias, RMSE, AUC, and multi-line Brier/LogLoss."""
-    lam, kap, _ = model.predict_params(enc_df)
+    lam_h, lam_a, kap_tm, kap = model.predict_team_params(enc_df)
+    lam = lam_h + lam_a
     y = enc_df["total_corners"].to_numpy(dtype=float)
     base_mu = np.exp(enc_df["enc_league_mean"].to_numpy(dtype=float))
 
@@ -1518,8 +1519,13 @@ def _evaluate_split(
         "league": enc_df["league"].to_numpy(),
         "home": enc_df["HomeTeam"].to_numpy(),
         "away": enc_df["AwayTeam"].to_numpy(),
+        "actual_home_corners": enc_df["HC"].to_numpy(dtype=int) if "HC" in enc_df.columns else np.nan,
+        "actual_away_corners": enc_df["AC"].to_numpy(dtype=int) if "AC" in enc_df.columns else np.nan,
         "actual_corners": y.astype(int),
+        "pred_mu_home": np.round(lam_h, 3),
+        "pred_mu_away": np.round(lam_a, 3),
         "pred_lambda": np.round(lam, 3),
+        "pred_kappa_team": np.round(kap_tm, 2),
         "pred_kappa": np.round(kap, 2),
         "tg": np.round(enc_df["TG"].to_numpy(dtype=float), 3) if "TG" in enc_df.columns else np.nan,
         "sup": np.round(enc_df["SUP"].to_numpy(dtype=float), 3) if "SUP" in enc_df.columns else np.nan,
@@ -2967,10 +2973,12 @@ def pick_best_corner_play(
     max_line_dist: float = 1.5,
     min_model_prob: float = 0.40,
     max_model_prob: float = 0.65,
+    half_lines_only: bool = True,
 ) -> dict | None:
     """
     Evaluate liquid main corner O/U lines within |line - mu_total| <= max_line_dist
     and return the single best +EV play ranked by Quarter-Kelly fraction (prevents tail-line Winner's Curse).
+    Defaults to `half_lines_only=True` (.5 lines only, no 9.0/10.0/11.0 integer push lines) to match HKJC's board.
     """
     best = None
     min_p = float(min_model_prob) / 100.0 if min_model_prob > 1.0 else float(min_model_prob)
@@ -2979,6 +2987,8 @@ def pick_best_corner_play(
 
     for line_val, info in sorted(lines_dict.items()):
         ln = float(line_val)
+        if half_lines_only and abs((ln - 0.5) - round(ln - 0.5)) > 1e-6:
+            continue
         if ln < min_line or ln > max_line or abs(ln - mu_total) > max_line_dist:
             continue
         p_o, p_u, p_push = PolyUNegBinCornerModel.prob_ou(mu_total, kappa, ln)

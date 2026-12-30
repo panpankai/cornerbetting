@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import os
 import sys
 import time
@@ -197,13 +199,14 @@ def main() -> int:
     days_back = _env_int("BACKFILL_DAYS_BACK", 3)
     max_matches = _env_int("MAX_MATCHES_PER_RUN", 120)
     sleep_sec = float(os.environ.get("ESPN_SLEEP_SEC", "0.30") or "0.30")
+    refresh_eval_anchors = os.environ.get("REFRESH_EVAL_ANCHORS", "false").strip().lower() in ("1", "true", "yes", "on")
 
     leagues_env = os.environ.get("HT_LEAGUES", "Bundesliga,La Liga,Serie A,EPL").strip()
     target_leagues = [x.strip() for x in leagues_env.split(",") if x.strip() in LEAGUE_CONFIG]
 
     print(
         f"[HT-FT SYNC] Leagues={target_leagues} | days_back={days_back} | "
-        f"max_matches={max_matches} | sleep={sleep_sec}s"
+        f"max_matches={max_matches} | sleep={sleep_sec}s | refresh_eval_anchors={refresh_eval_anchors}"
     )
 
     df_existing, load_err = load_ht_ft_stats(limit=5000)
@@ -233,14 +236,19 @@ def main() -> int:
         print(f"[HT-FT SYNC] Walk-forward anchor index ready ({len(bundle['eval_predictions'])} historical rows).")
     fallback_idx = _build_fallback_anchor_index(bundle)
 
-    # Self-heal existing rows whose `pre_match_mu` or `pre_match_sup` was empty on an earlier sync
-    # (e.g., ESPN finished before football-data.co.uk published the match, or alias added later).
+    # Self-heal existing rows whose `pre_match_mu` or `pre_match_sup` was empty on an earlier sync,
+    # AND optionally refresh historical `eval_walk_forward` anchors after a model upgrade (never overwriting
+    # live `daily_cache` or manually logged HKJC rows).
     if not df_existing.empty and "match_key" in df_existing.columns:
         patches = []
         for row in df_existing.itertuples(index=False):
             mu_missing = pd.isna(getattr(row, "pre_match_mu", None))
             sup_missing = pd.isna(getattr(row, "pre_match_sup", None))
-            if not (mu_missing or sup_missing):
+            anc_src = str(getattr(row, "anchor_source", "") or "").strip()
+            hkjc_flag = bool(getattr(row, "hkjc_logged", False)) if pd.notna(getattr(row, "hkjc_logged", False)) else False
+            can_refresh = refresh_eval_anchors and (anc_src == "eval_walk_forward") and (not hkjc_flag)
+
+            if not (mu_missing or sup_missing or can_refresh):
                 continue
             anc = _lookup_anchor(
                 anchor_idx,
@@ -248,18 +256,23 @@ def main() -> int:
                 str(getattr(row, "match_date_utc", "")),
                 str(getattr(row, "home_team", "")),
                 str(getattr(row, "away_team", "")),
-                fallback_idx=fallback_idx,
+                fallback_idx=None if can_refresh else fallback_idx,
             )
             if not anc:
                 continue
-            # Only patch columns that are currently NULL so existing live anchors aren't overwritten
             patch_rec = {"match_key": str(row.match_key)}
-            for col_k, val_k in anc.items():
-                if col_k == "anchor_source":
-                    if mu_missing:
+            if can_refresh:
+                for col_k, val_k in anc.items():
+                    old_v = getattr(row, col_k, None)
+                    if val_k is not None and (pd.isna(old_v) or old_v != val_k):
                         patch_rec[col_k] = val_k
-                elif pd.isna(getattr(row, col_k, None)):
-                    patch_rec[col_k] = val_k
+            else:
+                for col_k, val_k in anc.items():
+                    if col_k == "anchor_source":
+                        if mu_missing:
+                            patch_rec[col_k] = val_k
+                    elif pd.isna(getattr(row, col_k, None)):
+                        patch_rec[col_k] = val_k
             if len(patch_rec) > 1:
                 patches.append(patch_rec)
         if patches:
