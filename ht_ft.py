@@ -105,6 +105,34 @@ HKJC_OWNED_COLS = {
 DEFAULT_EMPIRICAL_2H_SHARE = 0.55
 
 
+class EspnRateLimitError(RuntimeError):
+    """Raised when ESPN CDN returns HTTP 403/429 even after header fallback."""
+
+
+def _espn_get_json(url: str, params: dict, raise_on_limit: bool = False) -> dict | None:
+    """
+    GET an ESPN JSON endpoint with lightweight User-Agent and a single default-requests-header
+    retry if ESPN's CDN returns HTTP 403/429. Raises EspnRateLimitError when `raise_on_limit=True`.
+    """
+    last_status = None
+    for hdrs in ({"User-Agent": "Mozilla/5.0"}, None):
+        try:
+            r = requests.get(url, params=params, headers=hdrs, timeout=15)
+        except Exception:
+            return None
+        last_status = r.status_code
+        if r.status_code == 200:
+            try:
+                return r.json()
+            except Exception:
+                return None
+        if r.status_code not in (403, 429):
+            return None
+    if raise_on_limit and last_status in (403, 429):
+        raise EspnRateLimitError(f"ESPN CDN returned HTTP {last_status} for {url} ({params})")
+    return None
+
+
 def _parse_clock_minute(clock_str) -> int | None:
     """Parse ESPN clock display like \"18'\" or \"45'+2'\" -> base integer minute (18, 45)."""
     if not clock_str:
@@ -142,20 +170,17 @@ def _canonical_name(raw_name: str, known_teams=None) -> str:
     return TEAM_NAME_ALIASES.get(key, str(raw_name).strip())
 
 
-def fetch_espn_scoreboard_events(league_name: str, ymd: str) -> list[dict]:
+def fetch_espn_scoreboard_events(league_name: str, ymd: str, raise_on_limit: bool = False) -> list[dict]:
     """Fetch ESPN public soccer scoreboard events for one YYYYMMDD date (0 API keys)."""
     cfg = LEAGUE_CONFIG.get(league_name) or {}
     slug = cfg.get("espn_slug")
     if not slug:
         return []
     url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{slug}/scoreboard"
-    try:
-        r = requests.get(url, params={"dates": ymd}, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
-        if r.status_code != 200:
-            return []
-        return r.json().get("events", []) or []
-    except Exception:
+    data = _espn_get_json(url, {"dates": ymd}, raise_on_limit=raise_on_limit)
+    if not isinstance(data, dict):
         return []
+    return data.get("events", []) or []
 
 
 def parse_espn_summary_ht_ft(
@@ -449,20 +474,22 @@ def parse_espn_summary_ht_ft(
     }
 
 
-def fetch_espn_match_ht_ft(league_name: str, event_id: str, known_teams=None) -> dict | None:
+def fetch_espn_match_ht_ft(
+    league_name: str,
+    event_id: str,
+    known_teams=None,
+    raise_on_limit: bool = False,
+) -> dict | None:
     """Fetch ESPN /summary for one match and parse HT/FT + live corner stats (0 API keys)."""
     cfg = LEAGUE_CONFIG.get(league_name) or {}
     slug = cfg.get("espn_slug")
     if not slug or not event_id:
         return None
     url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{slug}/summary"
-    try:
-        r = requests.get(url, params={"event": str(event_id)}, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
-        if r.status_code != 200:
-            return None
-        return parse_espn_summary_ht_ft(r.json(), league_name, str(event_id), known_teams=known_teams)
-    except Exception:
+    data = _espn_get_json(url, {"event": str(event_id)}, raise_on_limit=raise_on_limit)
+    if not isinstance(data, dict):
         return None
+    return parse_espn_summary_ht_ft(data, league_name, str(event_id), known_teams=known_teams)
 
 
 # ============================================================
@@ -474,20 +501,43 @@ def _strip_private_keys(rec: dict, allowed: set[str]) -> dict:
 
 
 def load_ht_ft_stats(limit: int = 2000) -> tuple[pd.DataFrame, str | None]:
+    """Paginated read from Supabase (1,000 rows/page) so >1,000 HT/FT rows never truncate silently."""
     url, key = _get_supabase_creds()
     if not url or not key:
         return pd.DataFrame(), "Missing Supabase credentials."
+    target = max(1, int(limit))
+    page_size = 1000
+    rows: list[dict] = []
+    offset = 0
     try:
-        resp = requests.get(
-            f"{url}/rest/v1/{HT_FT_TABLE}",
-            headers=_headers(key),
-            params={"select": "*", "order": "match_date_utc.desc", "limit": str(int(limit))},
-            timeout=15,
-        )
-        if resp.status_code == 200:
-            return pd.DataFrame(resp.json()), None
-        return pd.DataFrame(), f"Supabase read error ({resp.status_code}): {resp.text[:220]}"
+        while len(rows) < target:
+            ask = min(page_size, target - len(rows))
+            resp = requests.get(
+                f"{url}/rest/v1/{HT_FT_TABLE}",
+                headers=_headers(key),
+                params={
+                    "select": "*",
+                    "order": "match_date_utc.desc",
+                    "limit": str(ask),
+                    "offset": str(offset),
+                },
+                timeout=15,
+            )
+            if resp.status_code != 200:
+                if rows:
+                    break
+                return pd.DataFrame(), f"Supabase read error ({resp.status_code}): {resp.text[:220]}"
+            batch = resp.json() or []
+            if not batch:
+                break
+            rows.extend(batch)
+            if len(batch) < ask:
+                break
+            offset += len(batch)
+        return pd.DataFrame(rows), None
     except Exception as e:
+        if rows:
+            return pd.DataFrame(rows), None
         return pd.DataFrame(), f"Supabase read error: {e}"
 
 

@@ -9,6 +9,7 @@ import pandas as pd
 
 from db import _get_supabase_creds, load_bets, load_scan_snapshot, make_match_key
 from ht_ft import (
+    EspnRateLimitError,
     fetch_espn_match_ht_ft,
     fetch_espn_scoreboard_events,
     get_synced_ft_match_keys,
@@ -211,6 +212,111 @@ def _lookup_anchor(
     return {}
 
 
+def _build_scan_plan(
+    target_leagues: list[str],
+    eval_df: pd.DataFrame | None,
+    df_existing: pd.DataFrame,
+    today_utc,
+    recent_days: int,
+    need_historical: bool,
+    min_date_str: str,
+    max_hist_days: int | None = None,
+) -> list[tuple[str, str]]:
+    """
+    Build an ordered list of (league, YYYY-MM-DD) scoreboard dates to query:
+      1. Always scan the last `recent_days` calendar days across `target_leagues` for newly finished matches.
+      2. When backfilling historically (`need_historical=True`), query ONLY real match dates from
+         `eval_predictions` (>= `min_date_str`, e.g. 2024-09-14) that still have at least one unsynced
+         match in Supabase — cutting ESPN scoreboard HTTP calls by >85%.
+    """
+    plan: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    # 1. Recent calendar days first (newest -> oldest)
+    for d_off in range(0, max(0, int(recent_days)) + 1):
+        d_iso = (today_utc - timedelta(days=d_off)).strftime("%Y-%m-%d")
+        if d_iso < min_date_str:
+            break
+        for lg in target_leagues:
+            pair = (lg, d_iso)
+            if pair not in seen:
+                seen.add(pair)
+                plan.append(pair)
+
+    if not need_historical:
+        return plan
+
+    # Fallback to calendar scan only if eval_predictions is unavailable
+    if eval_df is None or eval_df.empty:
+        hist_cap = max_hist_days if max_hist_days is not None else 150
+        for d_off in range(int(recent_days) + 1, int(hist_cap) + 1):
+            d_iso = (today_utc - timedelta(days=d_off)).strftime("%Y-%m-%d")
+            if d_iso < min_date_str:
+                break
+            for lg in target_leagues:
+                pair = (lg, d_iso)
+                if pair not in seen:
+                    seen.add(pair)
+                    plan.append(pair)
+        return plan
+
+    # Build fast lookup of already-synced historical matches by (league, date)
+    synced_by_lg_date: dict[tuple[str, str], list[tuple[str, str]]] = {}
+    if not df_existing.empty and "ft_stats_synced" in df_existing.columns:
+        ex_sync = df_existing[df_existing["ft_stats_synced"].fillna(False).astype(bool)]
+        for r in ex_sync.itertuples(index=False):
+            lg_r = str(getattr(r, "league", ""))
+            dt_r = str(getattr(r, "match_date_utc", ""))[:10]
+            h_r = str(getattr(r, "home_team", ""))
+            a_r = str(getattr(r, "away_team", ""))
+            if lg_r and dt_r:
+                synced_by_lg_date.setdefault((lg_r, dt_r), []).append((h_r, a_r))
+
+    lg_rank = {lg: i for i, lg in enumerate(target_leagues)}
+    cutoff_lo = min_date_str
+    if max_hist_days is not None:
+        days_floor = (today_utc - timedelta(days=int(max_hist_days))).strftime("%Y-%m-%d")
+        cutoff_lo = max(cutoff_lo, days_floor)
+
+    ev_sub = eval_df[
+        eval_df["league"].isin(target_leagues) & (eval_df["date"].astype(str) >= cutoff_lo)
+    ].copy()
+    if ev_sub.empty:
+        return plan
+
+    ev_sub["_lg_ord"] = ev_sub["league"].map(lg_rank)
+    ev_sub = ev_sub.sort_values(["date", "_lg_ord"], ascending=[False, True])
+
+    needed_pairs: list[tuple[str, str]] = []
+    needed_seen: set[tuple[str, str]] = set()
+
+    for r in ev_sub.itertuples(index=False):
+        lg_r = str(r.league)
+        dt_r = str(r.date)[:10]
+        pair = (lg_r, dt_r)
+        if pair in seen or pair in needed_seen:
+            continue
+        dt_ts = pd.to_datetime(dt_r, errors="coerce")
+        if pd.isna(dt_ts):
+            continue
+        # Check if this match is already synced within +/-1 day (handles UTC/local date shifts)
+        already = False
+        for off in (0, -1, 1):
+            d_chk = (dt_ts + pd.Timedelta(days=off)).strftime("%Y-%m-%d")
+            for sh, sa in synced_by_lg_date.get((lg_r, d_chk), []):
+                if _espn_team_matches(str(r.home), sh) and _espn_team_matches(str(r.away), sa):
+                    already = True
+                    break
+            if already:
+                break
+        if not already:
+            needed_seen.add(pair)
+            needed_pairs.append(pair)
+
+    plan.extend(needed_pairs)
+    return plan
+
+
 def main() -> int:
     url, key = _get_supabase_creds()
     if not url or not key:
@@ -219,12 +325,13 @@ def main() -> int:
 
     days_back = _env_int("BACKFILL_DAYS_BACK", 3)
     max_matches = _env_int("MAX_MATCHES_PER_RUN", 120)
-    auto_target = _env_int("AUTO_BACKFILL_TARGET", 350)
-    auto_days = _env_int("AUTO_BACKFILL_DAYS", 150)
-    sleep_sec = float(os.environ.get("ESPN_SLEEP_SEC", "0.30") or "0.30")
+    auto_target = _env_int("AUTO_BACKFILL_TARGET", 1100)
+    min_backfill_date = os.environ.get("MIN_BACKFILL_DATE", "2024-09-14").strip() or "2024-09-14"
+    checkpoint_every = max(5, _env_int("CHECKPOINT_EVERY", 25))
+    sleep_sec = float(os.environ.get("ESPN_SLEEP_SEC", "0.75") or "0.75")
     refresh_eval_anchors = os.environ.get("REFRESH_EVAL_ANCHORS", "false").strip().lower() in ("1", "true", "yes", "on")
 
-    leagues_env = os.environ.get("HT_LEAGUES", "Bundesliga,La Liga,Serie A,EPL").strip()
+    leagues_env = os.environ.get("HT_LEAGUES", "La Liga,Serie A,Bundesliga,EPL").strip()
     target_leagues = [x.strip() for x in leagues_env.split(",") if x.strip() in LEAGUE_CONFIG]
 
     df_existing, load_err = load_ht_ft_stats(limit=5000)
@@ -238,6 +345,10 @@ def main() -> int:
 
     available_cols = set(df_existing.columns.tolist()) if not df_existing.empty else None
     synced_keys = get_synced_ft_match_keys(df_existing)
+    synced_event_ids: set[str] = set()
+    if not df_existing.empty and "espn_event_id" in df_existing.columns and "ft_stats_synced" in df_existing.columns:
+        ex_sync_mask = df_existing["ft_stats_synced"].fillna(False).astype(bool)
+        synced_event_ids = set(df_existing.loc[ex_sync_mask, "espn_event_id"].dropna().astype(str).tolist())
     all_existing_keys = set(df_existing["match_key"].astype(str).tolist()) if (not df_existing.empty and "match_key" in df_existing.columns) else set()
     existing_verified = (
         int(df_existing["split_verified"].fillna(False).astype(bool).sum())
@@ -245,18 +356,22 @@ def main() -> int:
         else 0
     )
 
-    if auto_target > 0 and existing_verified < auto_target:
-        days_back = max(days_back, auto_days)
-        max_matches = max(max_matches, 250)
+    auto_backfill_active = auto_target > 0 and existing_verified < auto_target
+    need_historical = auto_backfill_active or (days_back > 7)
+    recent_window = max(3, min(days_back, 7)) if need_historical else days_back
+    max_hist_days = None if auto_backfill_active else days_back
+
+    if auto_backfill_active:
         print(
             f"[AUTO-BACKFILL] Verified rows ({existing_verified}) < target ({auto_target}) -> "
-            f"auto-expanding scan to days_back={days_back}, max_matches={max_matches}."
+            f"scanning unsynced real matchdays >= {min_backfill_date} (chunk={max_matches}, sleep={sleep_sec}s, checkpoint={checkpoint_every})."
         )
 
     print(
-        f"[HT-FT SYNC] Leagues={target_leagues} | days_back={days_back} | "
-        f"max_matches={max_matches} | sleep={sleep_sec}s | refresh_eval_anchors={refresh_eval_anchors} | "
-        f"existing={len(all_existing_keys)} (verified={existing_verified}/{auto_target})"
+        f"[HT-FT SYNC] Leagues={target_leagues} | recent_days={recent_window} | "
+        f"max_matches={max_matches} | min_date={min_backfill_date} | sleep={sleep_sec}s | "
+        f"refresh_eval_anchors={refresh_eval_anchors} | existing={len(all_existing_keys)} "
+        f"(verified={existing_verified}/{auto_target})"
     )
 
     # Build point-in-time walk-forward anchor lookup from football-data.co.uk + same-day cache fallback
@@ -323,25 +438,60 @@ def main() -> int:
             print(f"[ANCHOR HEAL] {p_msg} (patched={p_cnt}/{len(patches)})")
 
     today_utc = now_hkt().date()
-    records = []
+    eval_df = bundle["eval_predictions"] if (bundle and "eval_predictions" in bundle) else None
+    scan_plan = _build_scan_plan(
+        target_leagues=target_leagues,
+        eval_df=eval_df,
+        df_existing=df_existing,
+        today_utc=today_utc,
+        recent_days=recent_window,
+        need_historical=need_historical,
+        min_date_str=min_backfill_date,
+        max_hist_days=max_hist_days,
+    )
+    print(f"[HT-FT SYNC] Smart matchday queue ready: {len(scan_plan)} (league, date) scoreboard call(s) planned.")
+
+    pending_batch: list[dict] = []
+    total_fetched = 0
+    total_upserted = 0
     verified_cnt = 0
     unverified_cnt = 0
     skipped_synced = 0
+    rate_limited = False
+    scoreboard_sleep = min(0.35, max(0.15, sleep_sec * 0.4))
 
-    for d_off in range(0, days_back + 1):
-        if len(records) >= max_matches:
-            break
-        ymd = (today_utc - timedelta(days=d_off)).strftime("%Y%m%d")
-        date_iso = (today_utc - timedelta(days=d_off)).strftime("%Y-%m-%d")
+    def _flush_checkpoint(reason: str) -> bool:
+        nonlocal total_upserted
+        if not pending_batch:
+            return True
+        c_ok, c_msg = upsert_ht_ft_stats_from_sync(
+            pending_batch, existing_keys=all_existing_keys, available_cols=available_cols
+        )
+        print(f"[CHECKPOINT:{reason}] {c_msg} (saved={c_ok}/{len(pending_batch)})")
+        if c_ok > 0:
+            total_upserted += c_ok
+            for item in pending_batch:
+                all_existing_keys.add(str(item["match_key"]))
+        pending_batch.clear()
+        return c_ok > 0
 
-        for lg in target_leagues:
-            if len(records) >= max_matches:
+    try:
+        for lg, date_iso in scan_plan:
+            if total_fetched >= max_matches:
                 break
+            ymd = date_iso.replace("-", "")
             known_teams = list(team_stats.get(lg, {}).keys())
-            events = fetch_espn_scoreboard_events(lg, ymd)
+            events = fetch_espn_scoreboard_events(lg, ymd, raise_on_limit=True)
+            time.sleep(scoreboard_sleep)
+
             for ev in events:
-                if len(records) >= max_matches:
+                if total_fetched >= max_matches:
                     break
+                ev_id = str(ev.get("id", "")).strip()
+                if ev_id and ev_id in synced_event_ids:
+                    skipped_synced += 1
+                    continue
+
                 comp = (ev.get("competitions") or [{}])[0]
                 st_type = (comp.get("status") or {}).get("type") or {}
                 st_name = str(st_type.get("name", "")).upper()
@@ -359,13 +509,15 @@ def main() -> int:
                 h_norm, _ = normalize_team_name(h_disp, known_teams)
                 a_norm, _ = normalize_team_name(a_disp, known_teams)
                 ev_date = str(ev.get("date") or date_iso)[:10]
+                if ev_date < min_backfill_date:
+                    continue
                 mk = make_match_key(lg, ev_date, h_norm, a_norm)
 
                 if mk in synced_keys:
                     skipped_synced += 1
                     continue
 
-                rec = fetch_espn_match_ht_ft(lg, str(ev.get("id", "")), known_teams=known_teams)
+                rec = fetch_espn_match_ht_ft(lg, ev_id, known_teams=known_teams, raise_on_limit=True)
                 time.sleep(sleep_sec)
                 if not rec or not rec.get("ft_stats_synced"):
                     continue
@@ -381,26 +533,29 @@ def main() -> int:
                 else:
                     unverified_cnt += 1
 
-                records.append(rec)
+                pending_batch.append(rec)
+                total_fetched += 1
                 synced_keys.add(rec["match_key"])
+                if ev_id:
+                    synced_event_ids.add(ev_id)
 
-                if len(records) % 20 == 0:
-                    print(f"  ... fetched {len(records)} match(es) so far (verified={verified_cnt})")
+                if len(pending_batch) >= checkpoint_every:
+                    _flush_checkpoint(f"batch-{total_fetched}")
+    except EspnRateLimitError as e:
+        rate_limited = True
+        print(f"[RATE LIMIT] {e} — halting cleanly and saving checkpoint.")
+
+    flushed_ok = _flush_checkpoint("final")
 
     print(
-        f"[HT-FT SYNC] Fetched={len(records)} (split_verified={verified_cnt}, unverified={unverified_cnt}, "
-        f"skipped_already_synced={skipped_synced})"
+        f"[HT-FT SYNC] Fetched={total_fetched} | Upserted={total_upserted} "
+        f"(split_verified={verified_cnt}, unverified={unverified_cnt}, "
+        f"skipped_already_synced={skipped_synced}, rate_limited={rate_limited}) | "
+        f"Projected Verified Total={existing_verified + verified_cnt}/{auto_target}"
     )
 
-    if records:
-        cnt, msg = upsert_ht_ft_stats_from_sync(
-            records, existing_keys=all_existing_keys, available_cols=available_cols
-        )
-        print(f"[UPSERT] {msg} (count={cnt})")
-        if cnt == 0:
-            return 1
-    else:
-        print("[UPSERT] Nothing new to upsert.")
+    if total_fetched > 0 and total_upserted == 0 and not flushed_ok:
+        return 1
     return 0
 
 

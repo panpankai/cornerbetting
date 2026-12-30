@@ -3,7 +3,8 @@ name: HT/FT Corner Stats Sync (ESPN, Key-Free)
 on:
   schedule:
     # Runs twice daily at 05:30 & 17:30 UTC (13:30 & 01:30 HKT) — 0 Odds API credits, 0 extra API keys.
-    # Auto-backfills 150d until 350+ verified HT/FT rows exist, then automatically drops back to 3-day sync.
+    # Auto-backfills real matchdays >= 2024-09-14 in safe 120-match chunks (0.75s sleep, 25-match checkpoints)
+    # until 1,100+ verified HT/FT rows exist, then automatically drops back to fast 3-day incremental sync.
     - cron: "30 5,17 * * *"
   workflow_dispatch:
     inputs:
@@ -51,11 +52,12 @@ jobs:
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
-          HT_LEAGUES: "Bundesliga,La Liga,Serie A,EPL"
+          HT_LEAGUES: "La Liga,Serie A,Bundesliga,EPL"
           BACKFILL_DAYS_BACK: ${{ github.event.inputs.days_back || '3' }}
           MAX_MATCHES_PER_RUN: ${{ github.event.inputs.max_matches || '120' }}
-          AUTO_BACKFILL_TARGET: "350"
-          AUTO_BACKFILL_DAYS: "150"
+          AUTO_BACKFILL_TARGET: "1100"
+          MIN_BACKFILL_DATE: "2024-09-14"
+          CHECKPOINT_EVERY: "25"
           REFRESH_EVAL_ANCHORS: ${{ github.event.inputs.refresh_eval_anchors || 'false' }}
-          ESPN_SLEEP_SEC: "0.30"
+          ESPN_SLEEP_SEC: "0.75"
         run: python backfill_ht_ft.py
