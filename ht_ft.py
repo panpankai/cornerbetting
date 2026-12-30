@@ -74,8 +74,11 @@ SYNC_OWNED_COLS = {
 
 ANCHOR_COLS = {
     "pre_match_mu",
+    "pre_match_mu_home",
+    "pre_match_mu_away",
     "pre_match_sup",
     "pre_match_kappa",
+    "pre_match_kappa_team",
     "pre_match_pinnacle_tg",
     "pre_match_corner_line",
     "anchor_source",
@@ -495,10 +498,14 @@ def get_synced_ft_match_keys(df_ht: pd.DataFrame) -> set[str]:
     return set(df_ht.loc[mask, "match_key"].astype(str).tolist())
 
 
-def patch_ht_ft_anchors(anchor_patches: list[dict]) -> tuple[int, str]:
+def patch_ht_ft_anchors(
+    anchor_patches: list[dict],
+    available_cols: set[str] | None = None,
+) -> tuple[int, str]:
     """
-    Non-destructively backfill missing pre-match anchor columns (`pre_match_mu`, `pre_match_kappa`,
-    `pre_match_sup`, `pre_match_pinnacle_tg`, `pre_match_corner_line`, `anchor_source`) onto
+    Non-destructively backfill missing pre-match anchor columns (`pre_match_mu`, `pre_match_mu_home`,
+    `pre_match_mu_away`, `pre_match_kappa`, `pre_match_kappa_team`, `pre_match_sup`,
+    `pre_match_pinnacle_tg`, `pre_match_corner_line`, `anchor_source`) onto
     existing `match_ht_ft_stats` rows by `match_key` without touching any HT/FT or HKJC columns.
     """
     if not anchor_patches:
@@ -507,6 +514,7 @@ def patch_ht_ft_anchors(anchor_patches: list[dict]) -> tuple[int, str]:
     if not url or not key:
         return 0, "Missing Supabase credentials."
 
+    allowed_anchor = ANCHOR_COLS if not available_cols else (ANCHOR_COLS & set(available_cols))
     now_iso = pd.Timestamp.utcnow().isoformat()
     ok_cnt = 0
     errors = []
@@ -517,7 +525,7 @@ def patch_ht_ft_anchors(anchor_patches: list[dict]) -> tuple[int, str]:
         body = {
             k: _clean_value(v)
             for k, v in item.items()
-            if k in ANCHOR_COLS and _clean_value(v) is not None
+            if k in allowed_anchor and _clean_value(v) is not None
         }
         if not body:
             continue
@@ -544,7 +552,11 @@ def patch_ht_ft_anchors(anchor_patches: list[dict]) -> tuple[int, str]:
     return ok_cnt, f"Backfilled pre-match anchors on {ok_cnt} existing row(s)."
 
 
-def upsert_ht_ft_stats_from_sync(records: list[dict], existing_keys: set[str] | None = None) -> tuple[int, str]:
+def upsert_ht_ft_stats_from_sync(
+    records: list[dict],
+    existing_keys: set[str] | None = None,
+    available_cols: set[str] | None = None,
+) -> tuple[int, str]:
     """
     Non-destructive upsert used by GitHub Actions / backfill_ht_ft.py.
     Only sends SYNC_OWNED_COLS (+ ANCHOR_COLS), so existing manual ht_hkjc_* columns are never overwritten.
@@ -556,6 +568,8 @@ def upsert_ht_ft_stats_from_sync(records: list[dict], existing_keys: set[str] | 
         return 0, "Missing Supabase credentials."
 
     allowed = SYNC_OWNED_COLS | ANCHOR_COLS
+    if available_cols:
+        allowed = allowed & set(available_cols)
     cleaned = [_strip_private_keys(r, allowed) for r in records]
     # Remove None anchors on existing rows so live anchors written by Tab 5 are preserved
     if existing_keys:
@@ -597,7 +611,11 @@ def upsert_ht_ft_stats_from_sync(records: list[dict], existing_keys: set[str] | 
     return total_ok, f"Upserted {total_ok} HT/FT stat row(s) to {HT_FT_TABLE} ({len(batches)} batch(es))."
 
 
-def upsert_ht_hkjc_snapshot(record: dict, ft_already_synced: bool = False) -> tuple[bool, str]:
+def upsert_ht_hkjc_snapshot(
+    record: dict,
+    ft_already_synced: bool = False,
+    available_cols: set[str] | None = None,
+) -> tuple[bool, str]:
     """
     Non-destructive upsert used by Tab 5 (manual live HKJC logger).
     Always writes identity + HKJC_OWNED_COLS; only writes HT/anchor preview fields when ft_stats_synced is False.
@@ -614,6 +632,8 @@ def upsert_ht_hkjc_snapshot(record: dict, ft_already_synced: bool = False) -> tu
         "ht_sot_h", "ht_sot_a", "ht_blocked_h", "ht_blocked_a", "ht_saves_h", "ht_saves_a",
     }
     allowed = base_identity | HKJC_OWNED_COLS | (set() if ft_already_synced else (ht_preview | ANCHOR_COLS))
+    if available_cols:
+        allowed = allowed & set(available_cols)
     body = _strip_private_keys(record, allowed)
     body["hkjc_logged"] = True
     body["logged_at_utc"] = pd.Timestamp.utcnow().isoformat()
@@ -782,3 +802,109 @@ def build_ht_context_flags(rec: dict, pre_sup: float | None, pre_mu: float | Non
     if not flags:
         flags.append("Balanced game state — no extreme 1H flags triggered.")
     return flags
+
+
+def summarize_ht_game_states(
+    df_ht: pd.DataFrame,
+    f_2h: float = DEFAULT_EMPIRICAL_2H_SHARE,
+) -> pd.DataFrame:
+    """
+    Read-only Phase 2 empirical diagnostic: stacks verified HT/FT matches into team-halves
+    (2 rows per match: Home and Away) grouped by each team's Half-Time goal difference.
+    Compares actual 2H team corners against the neutral pre-match Part 1 team expectation (mu_team * f_2h).
+    """
+    if df_ht is None or df_ht.empty:
+        return pd.DataFrame()
+    req = {"ht_home_goals", "ht_away_goals", "ht_home_corners", "ht_away_corners", "ft_home_corners", "ft_away_corners"}
+    if not req.issubset(df_ht.columns):
+        return pd.DataFrame()
+
+    sub = df_ht.copy()
+    if "split_verified" in sub.columns:
+        sub = sub[sub["split_verified"].fillna(False).astype(bool)]
+    if sub.empty:
+        return pd.DataFrame()
+
+    has_sh = "sh_home_corners" in sub.columns and "sh_away_corners" in sub.columns
+    has_tm_mu = "pre_match_mu_home" in sub.columns and "pre_match_mu_away" in sub.columns
+
+    records = []
+    for row in sub.itertuples(index=False):
+        hg = getattr(row, "ht_home_goals", None)
+        ag = getattr(row, "ht_away_goals", None)
+        hc1 = getattr(row, "ht_home_corners", None)
+        ac1 = getattr(row, "ht_away_corners", None)
+        hcf = getattr(row, "ft_home_corners", None)
+        acf = getattr(row, "ft_away_corners", None)
+        if any(pd.isna(v) for v in (hg, ag, hc1, ac1, hcf, acf)):
+            continue
+
+        sh_h = getattr(row, "sh_home_corners", None) if has_sh else None
+        sh_a = getattr(row, "sh_away_corners", None) if has_sh else None
+        sh_h = float(sh_h) if pd.notna(sh_h) else float(hcf) - float(hc1)
+        sh_a = float(sh_a) if pd.notna(sh_a) else float(acf) - float(ac1)
+        if sh_h < 0 or sh_a < 0:
+            continue
+
+        mu_h = getattr(row, "pre_match_mu_home", None) if has_tm_mu else None
+        mu_a = getattr(row, "pre_match_mu_away", None) if has_tm_mu else None
+        gd_h = int(hg) - int(ag)
+
+        for gd_val, c1_val, c2_val, pre_mu_tm in (
+            (gd_h, float(hc1), sh_h, float(mu_h) if pd.notna(mu_h) else np.nan),
+            (-gd_h, float(ac1), sh_a, float(mu_a) if pd.notna(mu_a) else np.nan),
+        ):
+            if gd_val <= -2:
+                bkt = "Trailing 2+ (≤ -2)"
+            elif gd_val == -1:
+                bkt = "Trailing 1 (-1)"
+            elif gd_val == 0:
+                bkt = "Level (0)"
+            elif gd_val == 1:
+                bkt = "Leading 1 (+1)"
+            else:
+                bkt = "Leading 2+ (≥ +2)"
+            records.append({
+                "bucket": bkt,
+                "c1": c1_val,
+                "c2": c2_val,
+                "exp_2h": pre_mu_tm * float(f_2h) if pd.notna(pre_mu_tm) else np.nan,
+            })
+
+    if not records:
+        return pd.DataFrame()
+
+    rdf = pd.DataFrame(records)
+    order = [
+        "Trailing 2+ (≤ -2)",
+        "Trailing 1 (-1)",
+        "Level (0)",
+        "Leading 1 (+1)",
+        "Leading 2+ (≥ +2)",
+    ]
+    out_rows = []
+    for bkt in order:
+        grp = rdf[rdf["bucket"] == bkt]
+        if grp.empty:
+            continue
+        n = len(grp)
+        avg_1h = float(grp["c1"].mean())
+        avg_2h = float(grp["c2"].mean())
+        anc = grp[grp["exp_2h"].notna()]
+        if len(anc) >= 1 and float(anc["exp_2h"].mean()) > 0:
+            avg_exp = float(anc["exp_2h"].mean())
+            act_anc = float(anc["c2"].mean())
+            lift_pct = ((act_anc / avg_exp) - 1.0) * 100.0
+        else:
+            avg_exp = np.nan
+            lift_pct = np.nan
+        out_rows.append({
+            "Team HT State": bkt,
+            "Team-Halves (N)": n,
+            "Avg 1H Corners": round(avg_1h, 2),
+            "Actual 2H Corners": round(avg_2h, 2),
+            "Anchored (N)": len(anc),
+            "Pre-Match 2H Exp": round(avg_exp, 2) if pd.notna(avg_exp) else np.nan,
+            "Lift vs Neutral %": round(lift_pct, 1) if pd.notna(lift_pct) else np.nan,
+        })
+    return pd.DataFrame(out_rows)

@@ -28,6 +28,7 @@ from ht_ft import (
     load_ht_ft_stats,
     neutral_remaining_baseline,
     neutral_team_remaining_baselines,
+    summarize_ht_game_states,
     upsert_ht_hkjc_snapshot,
 )
 from model import (
@@ -2646,8 +2647,11 @@ with tab_ht:
             save_rec = dict(active_rec)
             save_rec.update({
                 "pre_match_mu": pre_mu,
+                "pre_match_mu_home": pre_mu_h,
+                "pre_match_mu_away": pre_mu_a,
                 "pre_match_sup": pre_sup,
                 "pre_match_kappa": pre_kap,
+                "pre_match_kappa_team": pre_kap_tm,
                 "pre_match_pinnacle_tg": pre_tg,
                 "pre_match_corner_line": pre_corner_line,
                 "anchor_source": anchor_src,
@@ -2669,7 +2673,10 @@ with tab_ht:
                 hit = df_ht[df_ht["match_key"] == save_rec["match_key"]]
                 if not hit.empty:
                     ft_already = bool(hit["ft_stats_synced"].iloc[0])
-            ok_log, msg_log = upsert_ht_hkjc_snapshot(save_rec, ft_already_synced=ft_already)
+            ht_avail_cols = set(df_ht.columns.tolist()) if not df_ht.empty else None
+            ok_log, msg_log = upsert_ht_hkjc_snapshot(
+                save_rec, ft_already_synced=ft_already, available_cols=ht_avail_cols
+            )
             if ok_log:
                 st.success(msg_log)
                 st.rerun()
@@ -2678,6 +2685,24 @@ with tab_ht:
 
     if not df_ht.empty:
         st.markdown("---")
+        f_2h_all, _ = compute_empirical_2h_share(df_ht, league=None, min_rows=50)
+        ht_diag_df = summarize_ht_game_states(df_ht, f_2h=f_2h_all)
+        if not ht_diag_df.empty:
+            st.markdown("#### Empirical HT Game-State Breakdown (Stacked Team-Halves — Diagnostic Only)")
+            st.caption(
+                f"Stacks every verified match into 2 team-halves (Home & Away) using global 2H share **{f_2h_all*100:.1f}%**. "
+                "Read-only tracker for the Phase 2 team-level 2H model (no live +EV badges until 300+ verified matches & 100+ HKJC snapshots)."
+            )
+            render_copyable_table(
+                ht_diag_df,
+                formatters={
+                    "Avg 1H Corners": _num_fmt(2),
+                    "Actual 2H Corners": _num_fmt(2),
+                    "Pre-Match 2H Exp": _num_fmt(2),
+                    "Lift vs Neutral %": _num_fmt(1, suffix="%", signed=True),
+                },
+            )
+
         st.markdown("#### Recent `match_ht_ft_stats` Rows (Copyable)")
         show_cols = [
             c for c in [
@@ -2686,7 +2711,16 @@ with tab_ht:
                 "ft_home_corners", "ft_away_corners", "second_half_corners", "split_verified",
                 "first_goal_minute", "first_red_card_minute", "snapshot_minute",
                 "ht_hkjc_line", "ht_hkjc_over", "ht_hkjc_under",
-                "pre_match_mu", "ft_stats_synced", "hkjc_logged",
+                "pre_match_mu", "pre_match_mu_home", "pre_match_mu_away", "pre_match_sup",
+                "ft_stats_synced", "hkjc_logged",
             ] if c in df_ht.columns
         ]
-        render_copyable_table(df_ht[show_cols].head(40))
+        render_copyable_table(
+            df_ht[show_cols].head(40),
+            formatters={
+                "pre_match_mu": _num_fmt(2),
+                "pre_match_mu_home": _num_fmt(2),
+                "pre_match_mu_away": _num_fmt(2),
+                "pre_match_sup": _num_fmt(2, signed=True),
+            },
+        )

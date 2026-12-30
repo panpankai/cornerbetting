@@ -44,6 +44,9 @@ def _build_eval_anchor_index(eval_df: pd.DataFrame) -> dict:
         return idx
     has_tg = "tg" in eval_df.columns
     has_sup = "sup" in eval_df.columns
+    has_mu_h = "pred_mu_home" in eval_df.columns
+    has_mu_a = "pred_mu_away" in eval_df.columns
+    has_kap_tm = "pred_kappa_team" in eval_df.columns
     for row in eval_df.itertuples(index=False):
         key = (str(row.league), str(row.date))
         rec = {
@@ -53,6 +56,12 @@ def _build_eval_anchor_index(eval_df: pd.DataFrame) -> dict:
             "kappa": float(row.pred_kappa),
             "source": "eval_walk_forward",
         }
+        if has_mu_h and pd.notna(row.pred_mu_home):
+            rec["mu_home"] = float(row.pred_mu_home)
+        if has_mu_a and pd.notna(row.pred_mu_away):
+            rec["mu_away"] = float(row.pred_mu_away)
+        if has_kap_tm and pd.notna(row.pred_kappa_team):
+            rec["kappa_team"] = float(row.pred_kappa_team)
         if has_tg and pd.notna(row.tg):
             rec["tg"] = float(row.tg)
         if has_sup and pd.notna(row.sup):
@@ -80,7 +89,10 @@ def _build_fallback_anchor_index(bundle: dict | None) -> dict:
                     "home": str(sc.get("home_team", "")),
                     "away": str(sc.get("away_team", "")),
                     "mu": float(sc["mu_total"]),
+                    "mu_home": float(sc["mu_home"]) if sc.get("mu_home") is not None else None,
+                    "mu_away": float(sc["mu_away"]) if sc.get("mu_away") is not None else None,
                     "kappa": float(sc["kappa"]) if sc.get("kappa") is not None else None,
+                    "kappa_team": float(sc["kappa_team"]) if sc.get("kappa_team") is not None else None,
                     "tg": float(sc["tg"]) if sc.get("tg") is not None else None,
                     "sup": float(sc["sup"]) if sc.get("sup") is not None else None,
                     "corner_line": float(bp["line"]) if bp.get("line") is not None else None,
@@ -118,7 +130,10 @@ def _build_fallback_anchor_index(bundle: dict | None) -> dict:
                                 "home": str(fx["home_team"]),
                                 "away": str(fx["away_team"]),
                                 "mu": float(pm["mu_total"]),
+                                "mu_home": float(pm["mu_home"]),
+                                "mu_away": float(pm["mu_away"]),
                                 "kappa": float(pm["kappa"]),
+                                "kappa_team": float(pm.get("kappa_team", 12.0)),
                                 "tg": float(tg),
                                 "sup": float(sup),
                                 "source": "daily_cache",
@@ -178,8 +193,14 @@ def _lookup_anchor(
                         "pre_match_mu": round(cand["mu"], 3),
                         "anchor_source": cand.get("source", "eval_walk_forward"),
                     }
+                    if cand.get("mu_home") is not None:
+                        out["pre_match_mu_home"] = round(cand["mu_home"], 3)
+                    if cand.get("mu_away") is not None:
+                        out["pre_match_mu_away"] = round(cand["mu_away"], 3)
                     if cand.get("kappa") is not None:
                         out["pre_match_kappa"] = round(cand["kappa"], 2)
+                    if cand.get("kappa_team") is not None:
+                        out["pre_match_kappa_team"] = round(cand["kappa_team"], 2)
                     if cand.get("sup") is not None:
                         out["pre_match_sup"] = round(cand["sup"], 3)
                     if cand.get("tg") is not None:
@@ -218,6 +239,7 @@ def main() -> int:
         )
         return 1
 
+    available_cols = set(df_existing.columns.tolist()) if not df_existing.empty else None
     synced_keys = get_synced_ft_match_keys(df_existing)
     all_existing_keys = set(df_existing["match_key"].astype(str).tolist()) if (not df_existing.empty and "match_key" in df_existing.columns) else set()
     print(f"[HT-FT SYNC] Existing rows={len(all_existing_keys)} | ft_stats_synced={len(synced_keys)}")
@@ -236,19 +258,24 @@ def main() -> int:
         print(f"[HT-FT SYNC] Walk-forward anchor index ready ({len(bundle['eval_predictions'])} historical rows).")
     fallback_idx = _build_fallback_anchor_index(bundle)
 
-    # Self-heal existing rows whose `pre_match_mu` or `pre_match_sup` was empty on an earlier sync,
+    # Self-heal existing rows whose `pre_match_mu`, `pre_match_mu_home/away`, or `pre_match_sup` was empty,
     # AND optionally refresh historical `eval_walk_forward` anchors after a model upgrade (never overwriting
     # live `daily_cache` or manually logged HKJC rows).
+    has_team_anchor_cols = bool(available_cols and {"pre_match_mu_home", "pre_match_mu_away"}.issubset(available_cols))
     if not df_existing.empty and "match_key" in df_existing.columns:
         patches = []
         for row in df_existing.itertuples(index=False):
             mu_missing = pd.isna(getattr(row, "pre_match_mu", None))
             sup_missing = pd.isna(getattr(row, "pre_match_sup", None))
+            tm_mu_missing = has_team_anchor_cols and (
+                pd.isna(getattr(row, "pre_match_mu_home", None))
+                or pd.isna(getattr(row, "pre_match_mu_away", None))
+            )
             anc_src = str(getattr(row, "anchor_source", "") or "").strip()
             hkjc_flag = bool(getattr(row, "hkjc_logged", False)) if pd.notna(getattr(row, "hkjc_logged", False)) else False
             can_refresh = refresh_eval_anchors and (anc_src == "eval_walk_forward") and (not hkjc_flag)
 
-            if not (mu_missing or sup_missing or can_refresh):
+            if not (mu_missing or sup_missing or tm_mu_missing or can_refresh):
                 continue
             anc = _lookup_anchor(
                 anchor_idx,
@@ -276,7 +303,7 @@ def main() -> int:
             if len(patch_rec) > 1:
                 patches.append(patch_rec)
         if patches:
-            p_cnt, p_msg = patch_ht_ft_anchors(patches)
+            p_cnt, p_msg = patch_ht_ft_anchors(patches, available_cols=available_cols)
             print(f"[ANCHOR HEAL] {p_msg} (patched={p_cnt}/{len(patches)})")
 
     today_utc = now_hkt().date()
@@ -350,7 +377,9 @@ def main() -> int:
     )
 
     if records:
-        cnt, msg = upsert_ht_ft_stats_from_sync(records, existing_keys=all_existing_keys)
+        cnt, msg = upsert_ht_ft_stats_from_sync(
+            records, existing_keys=all_existing_keys, available_cols=available_cols
+        )
         print(f"[UPSERT] {msg} (count={cnt})")
         if cnt == 0:
             return 1
