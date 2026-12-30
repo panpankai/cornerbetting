@@ -219,16 +219,13 @@ def main() -> int:
 
     days_back = _env_int("BACKFILL_DAYS_BACK", 3)
     max_matches = _env_int("MAX_MATCHES_PER_RUN", 120)
+    auto_target = _env_int("AUTO_BACKFILL_TARGET", 350)
+    auto_days = _env_int("AUTO_BACKFILL_DAYS", 150)
     sleep_sec = float(os.environ.get("ESPN_SLEEP_SEC", "0.30") or "0.30")
     refresh_eval_anchors = os.environ.get("REFRESH_EVAL_ANCHORS", "false").strip().lower() in ("1", "true", "yes", "on")
 
     leagues_env = os.environ.get("HT_LEAGUES", "Bundesliga,La Liga,Serie A,EPL").strip()
     target_leagues = [x.strip() for x in leagues_env.split(",") if x.strip() in LEAGUE_CONFIG]
-
-    print(
-        f"[HT-FT SYNC] Leagues={target_leagues} | days_back={days_back} | "
-        f"max_matches={max_matches} | sleep={sleep_sec}s | refresh_eval_anchors={refresh_eval_anchors}"
-    )
 
     df_existing, load_err = load_ht_ft_stats(limit=5000)
     if load_err:
@@ -242,7 +239,25 @@ def main() -> int:
     available_cols = set(df_existing.columns.tolist()) if not df_existing.empty else None
     synced_keys = get_synced_ft_match_keys(df_existing)
     all_existing_keys = set(df_existing["match_key"].astype(str).tolist()) if (not df_existing.empty and "match_key" in df_existing.columns) else set()
-    print(f"[HT-FT SYNC] Existing rows={len(all_existing_keys)} | ft_stats_synced={len(synced_keys)}")
+    existing_verified = (
+        int(df_existing["split_verified"].fillna(False).astype(bool).sum())
+        if (not df_existing.empty and "split_verified" in df_existing.columns)
+        else 0
+    )
+
+    if auto_target > 0 and existing_verified < auto_target:
+        days_back = max(days_back, auto_days)
+        max_matches = max(max_matches, 250)
+        print(
+            f"[AUTO-BACKFILL] Verified rows ({existing_verified}) < target ({auto_target}) -> "
+            f"auto-expanding scan to days_back={days_back}, max_matches={max_matches}."
+        )
+
+    print(
+        f"[HT-FT SYNC] Leagues={target_leagues} | days_back={days_back} | "
+        f"max_matches={max_matches} | sleep={sleep_sec}s | refresh_eval_anchors={refresh_eval_anchors} | "
+        f"existing={len(all_existing_keys)} (verified={existing_verified}/{auto_target})"
+    )
 
     # Build point-in-time walk-forward anchor lookup from football-data.co.uk + same-day cache fallback
     raw_fn = getattr(fetch_all_football_data, "__wrapped__", fetch_all_football_data)
@@ -273,7 +288,8 @@ def main() -> int:
             )
             anc_src = str(getattr(row, "anchor_source", "") or "").strip()
             hkjc_flag = bool(getattr(row, "hkjc_logged", False)) if pd.notna(getattr(row, "hkjc_logged", False)) else False
-            can_refresh = refresh_eval_anchors and (anc_src == "eval_walk_forward") and (not hkjc_flag)
+            # Also refresh total mu/kappa whenever backfilling new HC+AC team anchors on eval_walk_forward rows
+            can_refresh = (refresh_eval_anchors or tm_mu_missing) and (anc_src == "eval_walk_forward") and (not hkjc_flag)
 
             if not (mu_missing or sup_missing or tm_mu_missing or can_refresh):
                 continue
