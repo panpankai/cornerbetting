@@ -16,6 +16,15 @@ from db import (
     make_match_key,
     update_bet,
 )
+from ht_ft import (
+    build_ht_context_flags,
+    compute_empirical_2h_share,
+    fetch_espn_match_ht_ft,
+    fetch_espn_scoreboard_events,
+    load_ht_ft_stats,
+    neutral_remaining_baseline,
+    upsert_ht_hkjc_snapshot,
+)
 from model import (
     HKT_TZ,
     LEAGUE_CONFIG,
@@ -270,6 +279,12 @@ if "daily_scan_meta" not in st.session_state:
 if "daily_corner_scans" not in st.session_state:
     st.session_state["daily_corner_scans"] = []
 
+if "ht_events" not in st.session_state:
+    st.session_state["ht_events"] = []
+
+if "ht_active_rec" not in st.session_state:
+    st.session_state["ht_active_rec"] = None
+
 
 # ============================================================
 # Sidebar Controls
@@ -373,11 +388,12 @@ st.caption(
     f"Active κ̂ = {active_pred_kappa:.1f} (Enc κ = {enc_kappa_disp:.1f}) | Updated {bundle['updated_at']}"
 )
 
-tab_slate, tab_calc, tab_ledger, tab_diag = st.tabs([
+tab_slate, tab_calc, tab_ledger, tab_diag, tab_ht = st.tabs([
     "Upcoming Slate (+EV Scanner)",
     "Quick Match Calculator",
     "Bet Ledger, Auto-Settle & Drivers",
     "Model Validation",
+    "Live HT Tracker (Phase 2)",
 ])
 
 
@@ -1996,3 +2012,245 @@ with tab_diag:
             "Prod VMR (at μ)": _num_fmt(3),
         },
     )
+
+
+# ============================================================
+# TAB 5: LIVE HALF-TIME (HT) TRACKER & PHASE 2 LOGGER
+# ============================================================
+
+with tab_ht:
+    st.subheader("Live Half-Time Tracker & Phase 2 Data Collector (0 API Credits)")
+    st.caption(
+        "Collects **HT/FT corner stats** via key-free **ESPN** + manual **real live HKJC odds** into the isolated "
+        "`match_ht_ft_stats` table. No live `+EV%` badges are shown until Phase 2 gates pass "
+        "(**300+** verified HT/FT stats rows for statistical tests; **100+** logged HKJC odds rows for live profitability)."
+    )
+
+    df_ht, ht_err = load_ht_ft_stats(limit=2000)
+    if ht_err:
+        st.warning(
+            f"Supabase `match_ht_ft_stats` not ready yet ({ht_err}). "
+            "Run `match_ht_ft_stats_schema.sql` in Supabase SQL Editor once to enable logging."
+        )
+        verified_n = 0
+        hkjc_logged_n = 0
+        f_2h_global, _ = 0.55, 0
+    else:
+        verified_n = int(df_ht.get("split_verified", pd.Series(False, index=df_ht.index)).fillna(False).astype(bool).sum()) if not df_ht.empty else 0
+        hkjc_logged_n = int(df_ht.get("hkjc_logged", pd.Series(False, index=df_ht.index)).fillna(False).astype(bool).sum()) if not df_ht.empty else 0
+        f_2h_global, _ = compute_empirical_2h_share(df_ht, league=selected_league, min_rows=50)
+
+    g1, g2, g3 = st.columns(3)
+    g1.metric("Verified HT/FT Rows", f"{verified_n} / 300", f"{min(100, int(verified_n / 300 * 100))}% to Stat Gate")
+    g2.metric("Real HKJC Live Snapshots", f"{hkjc_logged_n} / 100", f"{min(100, int(hkjc_logged_n / 100 * 100))}% to ROI Gate")
+    g3.metric(
+        f"2H Corner Share ({selected_league})",
+        f"{f_2h_global * 100:.1f}%",
+        "Empirical" if verified_n >= 50 else "Default 55% (<50 rows)",
+    )
+
+    st.markdown("---")
+    hc1, hc2 = st.columns([1.4, 2.2])
+    with hc1:
+        ht_league = st.selectbox(
+            "ESPN Match League",
+            ["Bundesliga", "La Liga", "Serie A", "EPL", "Ligue 1"],
+            index=["Bundesliga", "La Liga", "Serie A", "EPL", "Ligue 1"].index(selected_league)
+            if selected_league in ("Bundesliga", "La Liga", "Serie A", "EPL", "Ligue 1")
+            else 0,
+            key="ht_league_sel",
+        )
+    with hc2:
+        st.write("")
+        if st.button("Load Today / Yesterday Matches (ESPN, 0 credits)", type="primary", width="stretch", key="ht_load_btn"):
+            now_dt = now_hkt().date()
+            loaded_evs = []
+            seen_ids = set()
+            with st.spinner(f"Loading {ht_league} matches from ESPN..."):
+                for off in (0, -1, 1):
+                    ymd = (now_dt + pd.Timedelta(days=off)).strftime("%Y%m%d")
+                    for ev in fetch_espn_scoreboard_events(ht_league, ymd):
+                        eid = str(ev.get("id", ""))
+                        if not eid or eid in seen_ids:
+                            continue
+                        seen_ids.add(eid)
+                        comp = (ev.get("competitions") or [{}])[0]
+                        st_type = (comp.get("status") or {}).get("type") or {}
+                        comps = comp.get("competitors") or []
+                        hc = next((c for c in comps if c.get("homeAway") == "home"), {})
+                        ac = next((c for c in comps if c.get("homeAway") == "away"), {})
+                        h_nm = (hc.get("team") or {}).get("displayName", "Home")
+                        a_nm = (ac.get("team") or {}).get("displayName", "Away")
+                        detail = st_type.get("shortDetail") or st_type.get("name") or ""
+                        loaded_evs.append({
+                            "event_id": eid,
+                            "league": ht_league,
+                            "home_disp": h_nm,
+                            "away_disp": a_nm,
+                            "label": f"[{detail}] {h_nm} vs {a_nm} ({str(ev.get('date',''))[:10]})",
+                        })
+            st.session_state["ht_events"] = loaded_evs
+            st.session_state["ht_active_rec"] = None
+            if not loaded_evs:
+                st.info(f"No {ht_league} matches found around today on ESPN.")
+
+    ht_events = [e for e in st.session_state.get("ht_events", []) if e.get("league") == ht_league]
+    if ht_events:
+        sel_label = st.selectbox(
+            "Select Match",
+            [e["label"] for e in ht_events],
+            key="ht_match_sel",
+        )
+        sel_ev = next(e for e in ht_events if e["label"] == sel_label)
+
+        if st.button("Refresh Live Stats (ESPN, 0 credits)", width="stretch", key="ht_refresh_btn"):
+            known_tm = list(team_stats.get(ht_league, {}).keys())
+            with st.spinner("Fetching ESPN live boxscore & commentary splits..."):
+                rec = fetch_espn_match_ht_ft(ht_league, sel_ev["event_id"], known_teams=known_tm)
+            if rec:
+                st.session_state["ht_active_rec"] = rec
+            else:
+                st.error("Could not fetch ESPN summary for this match right now.")
+
+    active_rec = st.session_state.get("ht_active_rec")
+    if active_rec and active_rec.get("league") == ht_league:
+        h_tm, a_tm = active_rec["home_team"], active_rec["away_team"]
+        # Attach pre-match anchor from loaded cache if available, otherwise compute from team stats + default odds
+        cached_fx_list = st.session_state.get("fixtures_by_league", {}).get(ht_league, [])
+        fx_hit = next(
+            (fx for fx in cached_fx_list if fx.get("home_team") == h_tm and fx.get("away_team") == a_tm),
+            None,
+        )
+        pre_mu = pre_sup = pre_kap = pre_tg = pre_corner_line = None
+        anchor_src = None
+        if fx_hit:
+            pre_tg, pre_sup = extract_tg_sup(
+                [fx_hit["odds_h"], fx_hit["odds_d"], fx_hit["odds_a"]],
+                [fx_hit["odds_o"], fx_hit["odds_u"]],
+                goal_line=fx_hit["goal_line"],
+            )
+            hf, ha, _, _ = get_team_venue_stats(team_stats, league_defaults, ht_league, h_tm, side="H")
+            af, aa, _, _ = get_team_venue_stats(team_stats, league_defaults, ht_league, a_tm, side="A")
+            hsf, hsa = get_team_venue_shots(team_stats, league_defaults, ht_league, h_tm, side="H")
+            asf, asa = get_team_venue_shots(team_stats, league_defaults, ht_league, a_tm, side="A")
+            pm = model.predict_fixture(
+                encoder, ht_league, pre_tg, pre_sup, hf, ha, af, aa,
+                home_shots_for=hsf, home_shots_ag=hsa, away_shots_for=asf, away_shots_ag=asa,
+                league_defaults=league_defaults,
+            )
+            pre_mu = round(pm["mu_total"], 2)
+            pre_sup = round(pre_sup, 2)
+            pre_kap = round(pm["kappa"], 2)
+            pre_tg = round(pre_tg, 2)
+            anchor_src = "daily_cache"
+            for sc in st.session_state.get("daily_corner_scans", []):
+                if isinstance(sc, dict) and sc.get("home_team") == h_tm and sc.get("away_team") == a_tm:
+                    bp = sc.get("best_play") or {}
+                    if bp.get("line") is not None:
+                        pre_corner_line = float(bp["line"])
+                    break
+
+        st.markdown(f"#### {h_tm} vs {a_tm} — `{active_rec.get('_clock_detail', '')}`")
+        m1, m2, m3, m4, m5 = st.columns(5)
+        m1.metric("Score (Live / FT)", f"{active_rec.get('_live_h_goals', '—')} - {active_rec.get('_live_a_goals', '—')}", f"HT: {active_rec.get('ht_home_goals', '—')}-{active_rec.get('ht_away_goals', '—')}")
+        m2.metric("1H Corners", f"{active_rec.get('ht_home_corners', '—')} - {active_rec.get('ht_away_corners', '—')}", f"Live/FT: {active_rec.get('_live_h_corners', '—')}-{active_rec.get('_live_a_corners', '—')}")
+        m3.metric("1H Blocked Shots", f"{active_rec.get('ht_blocked_h', '—')} - {active_rec.get('ht_blocked_a', '—')}", f"Saves: {active_rec.get('ht_saves_h', '—')}-{active_rec.get('ht_saves_a', '—')}")
+        m4.metric("1H Red Cards", f"{active_rec.get('ht_home_red', 0) or 0} - {active_rec.get('ht_away_red', 0) or 0}", f"1st Red: {active_rec.get('first_red_card_minute') or '—'}'")
+        m5.metric("Pre-Match Anchor", f"μ {pre_mu:.2f}" if pre_mu is not None else "No Cache", f"SUP {pre_sup:+.2f}" if pre_sup is not None else "Optional manual below")
+
+        # Plain-English Context Flags
+        for fl in build_ht_context_flags(active_rec, pre_sup, pre_mu):
+            st.write(f"- {fl}")
+
+        # Neutral Remaining-Time Baseline (uses empirical f_2H, NOT naive 50/50)
+        f_2h_lg, _ = compute_empirical_2h_share(df_ht, league=ht_league, min_rows=50) if not df_ht.empty else (0.55, 0)
+        mu_for_base = pre_mu if pre_mu is not None else float(lg_info.get("prod_mu", 9.8))
+        kap_for_base = pre_kap if pre_kap is not None else float(lg_info.get("prod_kappa", 55.0))
+        neutral = neutral_remaining_baseline(mu_for_base, kap_for_base, f_2h=f_2h_lg)
+        st.caption(
+            f"**Neutral 2H Baseline (no live adjustment):** λ_2H = **{neutral['lambda_rem']:.2f}** "
+            f"(μ_pre {mu_for_base:.2f} × {f_2h_lg*100:.1f}% 2H share, κ_2H = {neutral['kappa_rem']:.1f})"
+        )
+        render_copyable_table(
+            neutral["ladder"],
+            formatters={
+                "Line": _num_fmt(1),
+                "P(Over) %": _num_fmt(1, suffix="%"),
+                "Fair Over": _num_fmt(2),
+                "P(Under) %": _num_fmt(1, suffix="%"),
+                "Fair Under": _num_fmt(2),
+            },
+        )
+
+        st.markdown("#### Log Real Live HKJC Odds (Manual Snapshot)")
+        k1, k2, k3, k4, k5 = st.columns(5)
+        with k1:
+            snap_period = st.selectbox("Period", ["HALF_TIME", "FIRST_HALF", "SECOND_HALF"], key="ht_snap_period")
+        with k2:
+            snap_min = st.number_input("Minute", 0, 105, 45, 1, key="ht_snap_min")
+        with k3:
+            hk_line = st.number_input("Match Corner Line", 3.5, 20.5, 9.5, 0.5, key="ht_hk_line")
+        with k4:
+            hk_over = st.number_input("HKJC Over", 1.01, 15.0, 1.85, 0.01, key="ht_hk_over")
+        with k5:
+            hk_under = st.number_input("HKJC Under", 1.01, 15.0, 1.85, 0.01, key="ht_hk_under")
+
+        with st.expander("Optional: Team Corner Live Lines (Recommended — Highest Trailing-Favorite Signal)"):
+            t1, t2, t3, t4, t5, t6 = st.columns(6)
+            ht_h_ln = t1.number_input("Home Line", 0.0, 15.0, 0.0, 0.5, key="ht_h_ln")
+            ht_h_o = t2.number_input("Home Over", 0.0, 15.0, 0.0, 0.01, key="ht_h_o")
+            ht_h_u = t3.number_input("Home Under", 0.0, 15.0, 0.0, 0.01, key="ht_h_u")
+            ht_a_ln = t4.number_input("Away Line", 0.0, 15.0, 0.0, 0.5, key="ht_a_ln")
+            ht_a_o = t5.number_input("Away Over", 0.0, 15.0, 0.0, 0.01, key="ht_a_o")
+            ht_a_u = t6.number_input("Away Under", 0.0, 15.0, 0.0, 0.01, key="ht_a_u")
+
+        live_note = st.text_input("Optional Live Notes (e.g. heavy rain, dominant wingers, chasing must-win)", key="ht_live_note")
+
+        if st.button("Log HT Snapshot to Supabase", type="primary", width="stretch", disabled=bool(ht_err), key="ht_log_btn"):
+            save_rec = dict(active_rec)
+            save_rec.update({
+                "pre_match_mu": pre_mu,
+                "pre_match_sup": pre_sup,
+                "pre_match_kappa": pre_kap,
+                "pre_match_pinnacle_tg": pre_tg,
+                "pre_match_corner_line": pre_corner_line,
+                "anchor_source": anchor_src,
+                "snapshot_period": snap_period,
+                "snapshot_minute": int(snap_min),
+                "ht_hkjc_line": float(hk_line),
+                "ht_hkjc_over": float(hk_over),
+                "ht_hkjc_under": float(hk_under),
+                "ht_home_corner_line": float(ht_h_ln) if ht_h_ln > 0 else None,
+                "ht_home_over": float(ht_h_o) if ht_h_o > 1.0 else None,
+                "ht_home_under": float(ht_h_u) if ht_h_u > 1.0 else None,
+                "ht_away_corner_line": float(ht_a_ln) if ht_a_ln > 0 else None,
+                "ht_away_over": float(ht_a_o) if ht_a_o > 1.0 else None,
+                "ht_away_under": float(ht_a_u) if ht_a_u > 1.0 else None,
+                "live_notes": live_note.strip() or None,
+            })
+            ft_already = False
+            if not df_ht.empty and "match_key" in df_ht.columns:
+                hit = df_ht[df_ht["match_key"] == save_rec["match_key"]]
+                if not hit.empty:
+                    ft_already = bool(hit["ft_stats_synced"].iloc[0])
+            ok_log, msg_log = upsert_ht_hkjc_snapshot(save_rec, ft_already_synced=ft_already)
+            if ok_log:
+                st.success(msg_log)
+                st.rerun()
+            else:
+                st.error(msg_log)
+
+    if not df_ht.empty:
+        st.markdown("---")
+        st.markdown("#### Recent `match_ht_ft_stats` Rows (Copyable)")
+        show_cols = [
+            c for c in [
+                "match_date_utc", "league", "home_team", "away_team",
+                "ht_home_goals", "ht_away_goals", "ht_home_corners", "ht_away_corners",
+                "ft_home_corners", "ft_away_corners", "second_half_corners", "split_verified",
+                "first_goal_minute", "first_red_card_minute", "snapshot_minute",
+                "ht_hkjc_line", "ht_hkjc_over", "ht_hkjc_under",
+                "pre_match_mu", "ft_stats_synced", "hkjc_logged",
+            ] if c in df_ht.columns
+        ]
+        render_copyable_table(df_ht[show_cols].head(40))
