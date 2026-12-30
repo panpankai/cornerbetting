@@ -297,7 +297,13 @@ def main() -> int:
                 continue
 
             ho_auto = evaluate_holdout_play_worth(
-                bundle, lg, play["line"], play["bet_side"], play["model_prob"] / 100.0
+                bundle,
+                lg,
+                play["line"],
+                play["bet_side"],
+                play["model_prob"] / 100.0,
+                offered_odds=play["odds"],
+                vig_margin=0.05,
             )
             base_snap["best_play"] = play
             base_snap["holdout_worth"] = ho_auto["worth_short"]

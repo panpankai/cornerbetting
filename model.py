@@ -1607,11 +1607,15 @@ def evaluate_holdout_play_worth(
     line: float,
     side: str,
     model_prob: float,
+    offered_odds: float | None = None,
+    vig_margin: float = 0.07,
     min_n: int = 15,
 ) -> dict:
     """
-    Look up Holdout (20%) & Combined (70%) win-rate stats for a given (league, line, side)
-    and return a color-tier badge + formatted '9.5b -> W/N (xx.x%)' summary for Tab 1 & Tab 2.
+    Look up Unseen Holdout (20%) & Combined (70%) win-rate + ROI% stats for a given (league, line, side):
+      - `ho_roi_at_odds`: exact ROI% of the unseen Holdout 20% win rate at today's offered odds
+        (flags low-odds traps where a 58–60% win rate still loses money at e.g. 1.55 odds).
+      - `ho_sim_roi`: vig-adjusted synthetic benchmark ROI% against league base rate.
     """
     suffix = "b" if str(side).lower().startswith("o") else "s"
     side_key = "Over" if suffix == "b" else "Under"
@@ -1632,6 +1636,10 @@ def evaluate_holdout_play_worth(
             "short_code": short_code,
             "tier": "amber",
             "tag": "🟡 No HO Ref",
+            "ho_wr_cell": f"{short_code}: N/A",
+            "ho_roi_cell": "—",
+            "ho_roi_at_odds": np.nan,
+            "ho_sim_roi": np.nan,
             "worth_cell": f"{short_code} → N/A",
             "worth_short": f"{short_code} N/A",
             "model_wn": "—",
@@ -1658,9 +1666,16 @@ def evaluate_holdout_play_worth(
     model_wn = _fmt_wn(w, n)
     combined_wn = _fmt_wn(cb_w, cb_n) if cb_n > 0 else "—"
 
+    raw_frac = (ho_rec["raw_w"] / ho_rec["raw_n"]) if ho_rec["raw_n"] else np.nan
+    ho_sim_roi = _sim_roi_pct(w, n, raw_frac, vig_margin)
+    has_odds = (offered_odds is not None) and pd.notna(offered_odds) and float(offered_odds) > 1.0
+    ho_roi_at_odds = ((w / n) * float(offered_odds) - 1.0) * 100.0 if (n > 0 and has_odds) else np.nan
+
     lift_vs_raw = (pct - ho_rec["raw_pct"]) if (pd.notna(pct) and pd.notna(ho_rec["raw_pct"])) else 0.0
     if lg_q.get("tier") == "red":
         tier, tag = "red", f"🔴 Caution ({league})"
+    elif pd.notna(ho_roi_at_odds) and ho_roi_at_odds < 0.0 and pd.notna(be):
+        tier, tag = "amber", f"🟡 Low Odds (<BE {be:.2f})"
     elif basis != "HO Raw" and n >= 20 and lift_vs_raw >= 5.0 and pct >= 52.0:
         tier, tag = "green", "🟢 Top Edge"
     elif basis != "HO Raw" and n >= min_n and lift_vs_raw >= 2.0 and pct >= 50.0:
@@ -1670,7 +1685,25 @@ def evaluate_holdout_play_worth(
     else:
         tier, tag = "amber", "🟡 Standard"
 
-    worth_short = f"{ref_code} → {model_wn} ({lift_vs_raw:+.1f}% vs Lg)" if basis != "HO Raw" else f"{ref_code} → {model_wn}"
+    basis_lbl = "Lg Raw" if basis == "HO Raw" else basis
+    be_txt = f" | BE {be:.2f}" if pd.notna(be) else ""
+    ho_wr_cell = f"{ref_code}: {pct:.1f}% ({w}/{n} {basis_lbl}{be_txt})" if pd.notna(pct) else f"{ref_code}: {model_wn}"
+
+    if pd.notna(ho_roi_at_odds) and pd.notna(ho_sim_roi):
+        ho_roi_cell = f"{ho_roi_at_odds:+.1f}% @{float(offered_odds):.2f} | Sim {ho_sim_roi:+.1f}%"
+    elif pd.notna(ho_roi_at_odds):
+        ho_roi_cell = f"{ho_roi_at_odds:+.1f}% @{float(offered_odds):.2f}"
+    elif pd.notna(ho_sim_roi):
+        ho_roi_cell = f"Sim {ho_sim_roi:+.1f}%"
+    else:
+        ho_roi_cell = "—"
+
+    roi_note = f", HO ROI {ho_roi_at_odds:+.1f}%" if pd.notna(ho_roi_at_odds) else ""
+    worth_short = (
+        f"{ref_code} → {model_wn} ({lift_vs_raw:+.1f}% vs Lg{roi_note})"
+        if basis != "HO Raw"
+        else f"{ref_code} → {model_wn}{roi_note}"
+    )
     if basis != "HO Raw" and model_wn != raw_wn:
         worth_cell = f"{ref_code} → {model_wn} ({basis}, {lift_vs_raw:+.1f}% vs Lg {raw_wn})"
     else:
@@ -1680,6 +1713,10 @@ def evaluate_holdout_play_worth(
         "short_code": short_code,
         "tier": tier,
         "tag": tag,
+        "ho_wr_cell": ho_wr_cell,
+        "ho_roi_cell": ho_roi_cell,
+        "ho_roi_at_odds": round(float(ho_roi_at_odds), 1) if pd.notna(ho_roi_at_odds) else np.nan,
+        "ho_sim_roi": round(float(ho_sim_roi), 1) if pd.notna(ho_sim_roi) else np.nan,
         "worth_cell": worth_cell,
         "worth_short": worth_short,
         "model_wn": model_wn,

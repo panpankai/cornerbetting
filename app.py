@@ -43,6 +43,7 @@ from model import (
     get_team_venue_shots,
     get_team_venue_stats,
     grade_bet_outcome,
+    normalize_team_name,
     now_hkt,
     pick_best_corner_play,
     train_polyu_bundle,
@@ -245,6 +246,75 @@ def _hydrate_from_daily_snapshot(force: bool = False) -> tuple[bool, str]:
     return True, f"Loaded daily cache from {scanned_at} ({total_loaded} upcoming fixtures, 0 API credits)."
 
 
+@st.cache_data(ttl=300, show_spinner=False)
+def _fetch_hkjc_chl_cached(custom_query: str = "") -> tuple[list[dict], str]:
+    """Cached 5-min HKJC Corner Hi/Lo (CHL) GraphQL pull (0 API credits)."""
+    return fetch_hkjc_corners_beta(known_teams=None, custom_query=custom_query or None)
+
+
+def _auto_hydrate_hkjc_odds(team_stats: dict, custom_query: str = "", force: bool = False) -> None:
+    """
+    Automatically fetch live HKJC CHL lines and match them across all loaded leagues on page open
+    (0 API credits), preserving any manual user edits unless `force=True`.
+    """
+    if st.session_state.get("hkjc_hydrated") and not force:
+        return
+
+    if force:
+        _fetch_hkjc_chl_cached.clear()
+
+    hkjc_rows, hkjc_msg = _fetch_hkjc_chl_cached(custom_query or "")
+    st.session_state["hkjc_hydrated"] = True
+
+    if not hkjc_rows:
+        st.session_state["hkjc_last_preview"] = []
+        st.session_state["hkjc_matched_by_league"] = {}
+        lvl = "warning" if ("403" in hkjc_msg or "400" in hkjc_msg or "schema" in hkjc_msg.lower()) else "info"
+        st.session_state["hkjc_fetch_status"] = (lvl, hkjc_msg)
+        return
+
+    st.session_state["hkjc_last_preview"] = hkjc_rows
+    matched_by_lg: dict[str, int] = {}
+
+    for lg, loaded_fx in st.session_state.get("fixtures_by_league", {}).items():
+        if not loaded_fx:
+            matched_by_lg[lg] = 0
+            continue
+        known_lg_teams = list(team_stats.get(lg, {}).keys())
+        fx_lookup: dict[tuple[str, str], list[dict]] = {}
+        for fx in loaded_fx:
+            fx_lookup.setdefault((fx["home_team"], fx["away_team"]), []).append(fx)
+
+        cnt = 0
+        for row in hkjc_rows:
+            h_norm, _ = normalize_team_name(row.get("raw_home", row.get("home", "")), known_lg_teams)
+            a_norm, _ = normalize_team_name(row.get("raw_away", row.get("away", "")), known_lg_teams)
+            cands = fx_lookup.get((h_norm, a_norm), [])
+            if not cands:
+                continue
+            target_fx = cands[0]
+            ev_id = target_fx["event_id"]
+            existing_in = st.session_state["hkjc_inputs"].get(ev_id, {})
+            if not force and existing_in.get("manual"):
+                cnt += 1
+                continue
+            st.session_state["hkjc_inputs"][ev_id] = {
+                "line": float(row["hkjc_line"]),
+                "over": float(row["hkjc_over"]) if row.get("hkjc_over") else np.nan,
+                "under": float(row["hkjc_under"]) if row.get("hkjc_under") else np.nan,
+                "manual": False,
+            }
+            cnt += 1
+        matched_by_lg[lg] = cnt
+
+    st.session_state["hkjc_matched_by_league"] = matched_by_lg
+    tot_matched = sum(matched_by_lg.values())
+    st.session_state["hkjc_fetch_status"] = (
+        "success" if tot_matched > 0 else "info",
+        f"{hkjc_msg} Auto-matched {tot_matched} Big Five fixture(s).",
+    )
+
+
 _inject_copy_table_css()
 
 
@@ -266,6 +336,12 @@ if "hkjc_fetch_status" not in st.session_state:
 
 if "hkjc_last_preview" not in st.session_state:
     st.session_state["hkjc_last_preview"] = []
+
+if "hkjc_hydrated" not in st.session_state:
+    st.session_state["hkjc_hydrated"] = False
+
+if "hkjc_matched_by_league" not in st.session_state:
+    st.session_state["hkjc_matched_by_league"] = {}
 
 if "auto_scan_report" not in st.session_state:
     st.session_state["auto_scan_report"] = {}
@@ -339,6 +415,7 @@ if st.sidebar.button("Refresh Model & Recheck Connections", width="stretch"):
     st.cache_data.clear()
     st.cache_resource.clear()
     st.session_state["snapshot_hydrated"] = False
+    st.session_state["hkjc_hydrated"] = False
     st.rerun()
 
 
@@ -363,6 +440,9 @@ league_defaults = bundle["league_defaults"]
 lg_info = bundle["league_info"].get(selected_league, {})
 lg_quality = bundle["league_quality"].get(selected_league, {})
 prod_meta = bundle["prod_meta"]
+
+# Auto-load live HKJC Corner Hi/Lo odds across all cached leagues on page open (0 API credits)
+_auto_hydrate_hkjc_odds(team_stats, custom_query=hkjc_gql_query, force=False)
 
 # True model-predicted dispersion κ̂ (alongside raw encoder κ) for the selected league
 lg_fb = league_defaults.get(selected_league, {"home_for": 5.4, "home_ag": 4.4, "away_for": 4.4, "away_ag": 5.4})
@@ -452,21 +532,19 @@ with tab_slate:
             cl_lg = cl_lg[cl_lg["League"] == selected_league].drop(columns=["League"]).reset_index(drop=True)
             render_copyable_table(cl_lg, formatters={"Line": _num_fmt(1)})
 
-    fc0, fc1, fc2, fc3 = st.columns([1.4, 1.7, 1.6, 2.0])
+    fc0, fc1, fc2 = st.columns([1.8, 1.9, 2.8])
     with fc0:
-        if st.button("Reload Daily Cache (0 credits)", width="stretch", disabled=not db_ok):
-            ok_c, msg_c = _hydrate_from_daily_snapshot(force=True)
-            if ok_c:
-                st.success(msg_c)
-                st.rerun()
-            else:
-                st.warning(msg_c)
+        if st.button("🔄 Refresh Cache & HKJC Odds (0 credits)", type="primary", width="stretch"):
+            if db_ok:
+                _hydrate_from_daily_snapshot(force=True)
+            _auto_hydrate_hkjc_odds(team_stats, custom_query=hkjc_gql_query, force=True)
+            st.rerun()
     with fc1:
         if st.button(
-            f"Fetch Live {selected_league} (2 credits)",
-            type="primary",
+            f"⚡ Fetch Live {selected_league} EU Odds (2 credits)",
             width="stretch",
             disabled=not bool(api_key),
+            help="Optional manual Odds API call (2 credits). Daily cache + live HKJC CHL already load automatically for 0 credits.",
         ):
             with st.spinner(f"Fetching live {selected_league} EU sharp odds..."):
                 fx_list, meta = fetch_upcoming_fixtures_and_odds(
@@ -479,73 +557,25 @@ with tab_slate:
                     st.error(meta["error"])
                 else:
                     st.session_state["fixtures_by_league"][selected_league] = fx_list
+                    _auto_hydrate_hkjc_odds(team_stats, custom_query=hkjc_gql_query, force=False)
                     if not fx_list:
                         st.info(f"No upcoming {selected_league} matches in the next {horizon_days} days.")
     with fc2:
-        if st.button("Auto-Fetch HKJC Corners (Beta)", width="stretch"):
-            known_lg_teams = list(team_stats.get(selected_league, {}).keys())
-            with st.spinner("Testing HKJC GraphQL Corner Hi/Lo (CHL) feed..."):
-                hkjc_rows, hkjc_msg = fetch_hkjc_corners_beta(
-                    known_teams=known_lg_teams,
-                    custom_query=hkjc_gql_query or None,
-                )
-            if not hkjc_rows:
-                st.session_state["hkjc_last_preview"] = []
-                level = "warning" if ("403" in hkjc_msg or "400" in hkjc_msg or "schema" in hkjc_msg.lower()) else "info"
-                st.session_state["hkjc_fetch_status"] = (level, hkjc_msg)
-            else:
-                st.session_state["hkjc_last_preview"] = hkjc_rows
-                loaded_fx = st.session_state["fixtures_by_league"].get(selected_league, [])
-                matched_cnt = 0
-                if loaded_fx:
-                    fx_lookup = {}
-                    for fx in loaded_fx:
-                        fx_lookup.setdefault((fx["home_team"], fx["away_team"]), []).append(fx)
-                    for row in hkjc_rows:
-                        cands = fx_lookup.get((row["home"], row["away"]), [])
-                        if not cands:
-                            continue
-                        target_fx = cands[0]
-                        st.session_state["hkjc_inputs"][target_fx["event_id"]] = {
-                            "line": float(row["hkjc_line"]),
-                            "over": float(row["hkjc_over"]) if row.get("hkjc_over") else np.nan,
-                            "under": float(row["hkjc_under"]) if row.get("hkjc_under") else np.nan,
-                        }
-                        matched_cnt += 1
-                    st.session_state["hkjc_fetch_status"] = (
-                        "success" if matched_cnt > 0 else "info",
-                        f"{hkjc_msg} Matched {matched_cnt} of {len(loaded_fx)} loaded {selected_league} fixture(s).",
-                    )
-                    if matched_cnt > 0:
-                        st.rerun()
-                else:
-                    st.session_state["hkjc_fetch_status"] = (
-                        "success",
-                        f"{hkjc_msg} Load upcoming fixtures above to auto-fill the EV table.",
-                    )
-    with fc3:
         meta_cur = st.session_state["odds_api_meta"].get(selected_league, {})
+        lg_hkjc_cnt = st.session_state.get("hkjc_matched_by_league", {}).get(selected_league, 0)
+        tot_hkjc_chl = len(st.session_state.get("hkjc_last_preview", []))
+        hkjc_part = f" | HKJC CHL: **{lg_hkjc_cnt}** matched ({tot_hkjc_chl} live)"
         if meta_cur.get("fetched_at"):
             rem_s = meta_cur.get("remaining")
             rem_part = f" | Credits Left: **{rem_s}**" if rem_s is not None else ""
-            st.caption(
-                f"Data: **{meta_cur.get('fetched_at', '—')}**{rem_part} "
-                f"(cost: {meta_cur.get('last_cost', '2')})."
-            )
+            st.caption(f"Auto-Loaded: **{meta_cur.get('fetched_at', '—')}**{hkjc_part}{rem_part}.")
         else:
-            st.caption(
-                "Daily GitHub cache auto-loads for active leagues (**0 credits**). "
-                "Use **Fetch Live** only for an immediate refresh (2 credits)."
-            )
+            st.caption(f"Auto-loads Daily Cache + Live HKJC CHL (**0 credits**){hkjc_part}.")
 
     if st.session_state["hkjc_fetch_status"]:
         lvl, msg = st.session_state["hkjc_fetch_status"]
-        if lvl == "success":
-            st.success(msg)
-        elif lvl == "warning":
+        if lvl == "warning":
             st.warning(msg)
-        else:
-            st.info(msg)
 
     all_league_fixtures = st.session_state["fixtures_by_league"].get(selected_league, [])
     # Apply sidebar Fixture Horizon filter cleanly to cached/live fixtures
@@ -631,22 +661,31 @@ with tab_slate:
                 best_side, best_ev, best_prob, best_odds = None, np.nan, np.nan, np.nan
 
             ho_tag = "—"
-            ho_worth = "—"
+            ho_wr_cell = "—"
+            ho_roi_cell = "—"
             ho_info = None
 
             if best_side is not None:
+                ho_info = evaluate_holdout_play_worth(
+                    bundle,
+                    selected_league,
+                    hkjc_line,
+                    best_side,
+                    best_prob,
+                    offered_odds=best_odds,
+                    vig_margin=0.07,
+                )
+                ho_tag = ho_info["tag"]
+                ho_wr_cell = ho_info["ho_wr_cell"]
+                ho_roi_cell = ho_info["ho_roi_cell"]
+
                 staking = calculate_staking(
                     best_prob, best_odds, best_ev, push_prob=p_push,
                     flat_unit=flat_unit, bankroll=bankroll,
                     sizing_mode=sizing_mode, min_ev_threshold=min_ev_threshold,
                 )
                 if staking["is_play"]:
-                    ho_info = evaluate_holdout_play_worth(
-                        bundle, selected_league, hkjc_line, best_side, best_prob
-                    )
                     signal = f"{ho_info['short_code']} BUY ({staking['confidence_tier']})"
-                    ho_tag = ho_info["tag"]
-                    ho_worth = ho_info["worth_cell"]
                 else:
                     signal = "PASS"
             else:
@@ -681,7 +720,8 @@ with tab_slate:
                 "Best EV %": round(best_ev, 2) if pd.notna(best_ev) else np.nan,
                 "Signal": signal,
                 "HO Edge Tag": ho_tag,
-                "HO Worth (W/N)": ho_worth,
+                "HO 20% Win% (W/N)": ho_wr_cell,
+                "HO 20% ROI%": ho_roi_cell,
                 "Even Stake": staking["flat_stake"],
                 "Conf Stake": staking["conf_stake"],
             })
@@ -695,7 +735,8 @@ with tab_slate:
                     "Model P %": round(best_prob * 100.0, 1),
                     "Best EV %": round(best_ev, 2),
                     "HO Edge Tag": ho_info["tag"],
-                    "HO Model WR": f"{ho_info['model_wn']} ({ho_info['basis']})",
+                    "HO 20% Win% (W/N)": ho_info["ho_wr_cell"],
+                    "HO 20% ROI%": ho_info["ho_roi_cell"],
                     "HO League Raw WR": ho_info["raw_wn"],
                     "HO BE Odds": ho_info["be_odds"],
                     "Combined 70% WR": ho_info["combined_wn"],
@@ -783,19 +824,21 @@ with tab_slate:
             )
 
         if slate_mode == "Edit HKJC Odds":
-            b1, b2, b3 = st.columns([1.8, 2.2, 1.2])
+            b1, b2, b3 = st.columns([1.8, 2.2, 1.4])
             with b1:
                 if st.button("Apply HKJC Odds & Recalculate EV", type="primary", width="stretch"):
                     ed_reset = edited_slate.reset_index(drop=True)
                     for ev_id, (_, ed_row) in zip(event_ids, ed_reset.iterrows()):
+                        has_manual_odds = pd.notna(ed_row["HKJC Over"]) or pd.notna(ed_row["HKJC Under"])
                         st.session_state["hkjc_inputs"][ev_id] = {
                             "line": float(ed_row["HKJC Line"]) if pd.notna(ed_row["HKJC Line"]) else 9.5,
                             "over": float(ed_row["HKJC Over"]) if pd.notna(ed_row["HKJC Over"]) else np.nan,
                             "under": float(ed_row["HKJC Under"]) if pd.notna(ed_row["HKJC Under"]) else np.nan,
+                            "manual": bool(has_manual_odds),
                         }
                     st.rerun()
         else:
-            b2, b3 = st.columns([2.2, 1.2])
+            b2, b3 = st.columns([2.2, 1.4])
 
         with b2:
             if st.button(
@@ -818,10 +861,10 @@ with tab_slate:
                 else:
                     st.info(f"All {len(recordable_picks)} pick(s) are already in your ledger.")
         with b3:
-            if st.button("Clear HKJC Inputs", width="stretch"):
+            if st.button("Reset to Auto HKJC Odds", width="stretch"):
                 for ev_id in event_ids:
                     st.session_state["hkjc_inputs"].pop(ev_id, None)
-                st.session_state["hkjc_fetch_status"] = None
+                _auto_hydrate_hkjc_odds(team_stats, custom_query=hkjc_gql_query, force=True)
                 st.rerun()
 
         if actionable_cards:
@@ -1017,7 +1060,13 @@ with tab_slate:
                             continue
 
                         ho_auto = evaluate_holdout_play_worth(
-                            bundle, selected_league, play["line"], play["bet_side"], play["model_prob"] / 100.0
+                            bundle,
+                            selected_league,
+                            play["line"],
+                            play["bet_side"],
+                            play["model_prob"] / 100.0,
+                            offered_odds=play["odds"],
+                            vig_margin=0.05,
                         )
                         to_insert.append({
                             "bet_source": "auto_pinnacle",
@@ -1045,7 +1094,8 @@ with tab_slate:
                         report_rows.append({
                             "Match": f"{h_team} vs {a_team}",
                             "HO Edge": ho_auto["tag"],
-                            "HO Worth": ho_auto["worth_short"],
+                            "HO 20% Win%": ho_auto["ho_wr_cell"],
+                            "HO 20% ROI%": ho_auto["ho_roi_cell"],
                             "Result": f"LOG {play['bet_side']} {play['line']} @ {play['odds']:.2f} ({play['model_ev_pct']:+.2f}% EV, P={play['model_prob']:.1f}%, κ̂={pred['kappa']:.1f})",
                         })
 
@@ -1200,7 +1250,10 @@ with tab_slate:
                     flat_unit=flat_unit, bankroll=bankroll,
                     sizing_mode=sizing_mode, min_ev_threshold=min_ev_threshold,
                 )
-                ho_calc = evaluate_holdout_play_worth(bundle, selected_league, bet_line, bet_side, sel_prob)
+                ho_calc = evaluate_holdout_play_worth(
+                    bundle, selected_league, bet_line, bet_side, sel_prob,
+                    offered_odds=bet_odds, vig_margin=0.07,
+                )
 
                 s1, s2, s3, s4, s5 = st.columns(5)
                 s1.metric(
@@ -1210,9 +1263,9 @@ with tab_slate:
                 )
                 s2.metric("Expected Value", f"{ev_val:+.2f}%", staking["confidence_tier"])
                 s3.metric(
-                    f"Holdout Ref ({ho_calc['short_code']})",
+                    f"HO 20% Ref ({ho_calc['short_code']})",
                     ho_calc["model_wn"],
-                    f"{ho_calc['tag']} | Lg {ho_calc['raw_wn']}",
+                    f"{ho_calc['ho_roi_cell']} | {ho_calc['tag']}",
                 )
                 s4.metric("Even (Flat) Stake", f"${staking['flat_stake']:.2f}")
                 s5.metric(
