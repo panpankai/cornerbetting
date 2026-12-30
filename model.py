@@ -2596,6 +2596,7 @@ def fetch_upcoming_fixtures_and_odds(
         return [], meta
 
     now_utc = datetime.now(timezone.utc)
+    min_utc = now_utc - timedelta(hours=3)
     cutoff_utc = now_utc + timedelta(days=days_ahead)
     known_teams = list(team_stats.get(league_name, {}).keys())
 
@@ -2605,7 +2606,7 @@ def fetch_upcoming_fixtures_and_odds(
         if not comm_str:
             continue
         comm_utc = pd.to_datetime(comm_str, utc=True).to_pydatetime()
-        if comm_utc < now_utc or comm_utc > cutoff_utc:
+        if comm_utc < min_utc or comm_utc > cutoff_utc:
             continue
 
         raw_h = ev.get("home_team", "")

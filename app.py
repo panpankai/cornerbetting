@@ -1,6 +1,7 @@
 import html
 import math
 import re
+from datetime import timedelta, timezone
 
 import numpy as np
 import pandas as pd
@@ -30,6 +31,7 @@ from ht_ft import (
 from model import (
     HKT_TZ,
     LEAGUE_CONFIG,
+    _espn_team_matches,
     build_corner_level_tables,
     calculate_ev,
     calculate_staking,
@@ -176,13 +178,47 @@ def _validation_slice_checkboxes(key_prefix: str) -> tuple[str | None, str]:
         return None, "None"
 
 
-def _is_upcoming_fixture(fx: dict, now_local) -> bool:
+def _is_upcoming_fixture(fx: dict, now_local, post_ko_grace_hours: float = 3.0) -> bool:
+    """Keep upcoming fixtures AND recently kicked-off matches (within ~3h) so unfinished live matches stay visible."""
     ko_dt = pd.to_datetime(fx.get("kickoff_hkt"), errors="coerce")
     if pd.isna(ko_dt):
         return True
     if ko_dt.tzinfo is None:
         ko_dt = ko_dt.tz_localize(HKT_TZ)
-    return ko_dt.to_pydatetime() >= now_local
+    return ko_dt.to_pydatetime() >= (now_local - timedelta(hours=post_ko_grace_hours))
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def _fetch_espn_live_board_cached(league_name: str, ymds: tuple[str, ...]) -> list[dict]:
+    """Lightweight 2-min cached ESPN scoreboard status lookup (0 API credits) for in-play vs finished filtering."""
+    out = []
+    for ymd in ymds:
+        for ev in fetch_espn_scoreboard_events(league_name, ymd):
+            comp = (ev.get("competitions") or [{}])[0]
+            comps_tm = comp.get("competitors") or []
+            hc = next((c for c in comps_tm if c.get("homeAway") == "home"), None)
+            ac = next((c for c in comps_tm if c.get("homeAway") == "away"), None)
+            if not hc or not ac:
+                continue
+            st_type = (comp.get("status") or {}).get("type") or {}
+            st_name = str(st_type.get("name", "")).upper()
+            st_state = str(st_type.get("state", "")).lower()
+            short_detail = str(st_type.get("shortDetail") or st_type.get("description") or "").strip()
+            completed = bool(st_type.get("completed")) or st_name in (
+                "STATUS_FULL_TIME",
+                "STATUS_FINAL_AET",
+                "STATUS_FINAL_PEN",
+                "STATUS_POSTPONED",
+                "STATUS_CANCELED",
+            )
+            out.append({
+                "home": str((hc.get("team") or {}).get("displayName", "")).strip(),
+                "away": str((ac.get("team") or {}).get("displayName", "")).strip(),
+                "completed": completed,
+                "state": st_state,
+                "short_detail": short_detail,
+            })
+    return out
 
 
 def _hydrate_from_daily_snapshot(force: bool = False) -> tuple[bool, str]:
@@ -537,6 +573,7 @@ with tab_slate:
     fc0, fc1, fc2 = st.columns([1.8, 1.9, 2.8])
     with fc0:
         if st.button("🔄 Refresh Cache & HKJC Odds (0 credits)", type="primary", width="stretch"):
+            _fetch_espn_live_board_cached.clear()
             if db_ok:
                 _hydrate_from_daily_snapshot(force=True)
             _auto_hydrate_hkjc_odds(team_stats, custom_query=hkjc_gql_query, force=True)
@@ -580,19 +617,60 @@ with tab_slate:
             st.warning(msg)
 
     all_league_fixtures = st.session_state["fixtures_by_league"].get(selected_league, [])
-    # Apply sidebar Fixture Horizon filter cleanly to cached/live fixtures
+    # Apply sidebar Fixture Horizon filter + keep in-play/unfinished matches visible until full time
     now_filter = now_hkt()
-    fixtures = []
+    recent_ymds: set[str] = set()
+    parsed_fx_meta: list[tuple[dict, float | None]] = []
     for fx in all_league_fixtures:
         ko_dt = pd.to_datetime(fx.get("kickoff_hkt"), errors="coerce")
         if pd.isna(ko_dt):
-            fixtures.append(fx)
+            parsed_fx_meta.append((fx, None))
             continue
         if ko_dt.tzinfo is None:
             ko_dt = ko_dt.tz_localize(HKT_TZ)
-        hrs_diff = (ko_dt.to_pydatetime() - now_filter).total_seconds() / 3600.0
+        ko_py = ko_dt.to_pydatetime()
+        hrs_diff = (ko_py - now_filter).total_seconds() / 3600.0
+        parsed_fx_meta.append((fx, hrs_diff))
+        if -3.0 <= hrs_diff < 0.0:
+            ko_utc = ko_py.astimezone(timezone.utc)
+            recent_ymds.add(ko_utc.strftime("%Y%m%d"))
+            recent_ymds.add((ko_utc - timedelta(days=1)).strftime("%Y%m%d"))
+
+    espn_live_board = (
+        _fetch_espn_live_board_cached(selected_league, tuple(sorted(recent_ymds)))
+        if recent_ymds
+        else []
+    )
+
+    fixtures = []
+    live_badge_by_ev: dict[str, str] = {}
+    for fx, hrs_diff in parsed_fx_meta:
+        if hrs_diff is None:
+            fixtures.append(fx)
+            continue
         if 0.0 <= hrs_diff <= horizon_days * 24.0:
             fixtures.append(fx)
+        elif -3.0 <= hrs_diff < 0.0:
+            h_nm = str(fx.get("home_team", ""))
+            a_nm = str(fx.get("away_team", ""))
+            espn_hit = next(
+                (
+                    ev for ev in espn_live_board
+                    if _espn_team_matches(ev["home"], h_nm) and _espn_team_matches(ev["away"], a_nm)
+                ),
+                None,
+            )
+            if espn_hit is not None:
+                if espn_hit["completed"]:
+                    continue  # Match is confirmed finished on ESPN
+                sd = espn_hit["short_detail"]
+                badge = f"🟡 {sd or 'Pre'}" if espn_hit["state"] == "pre" else f"🔴 {sd or 'LIVE'}"
+                live_badge_by_ev[fx["event_id"]] = badge
+                fixtures.append(fx)
+            elif hrs_diff >= -2.1:
+                # Fallback if ESPN scoreboard didn't match: keep visible for ~126 min post-kickoff
+                live_badge_by_ev[fx["event_id"]] = "🔴 LIVE"
+                fixtures.append(fx)
 
     if not fixtures and st.session_state["hkjc_last_preview"]:
         with st.expander(f"Preview Fetched HKJC CHL Lines ({len(st.session_state['hkjc_last_preview'])})", expanded=True):
@@ -705,10 +783,13 @@ with tab_slate:
             avg_ht00 = float(np.mean(ht_vals) * 100.0) if ht_vals else np.nan
 
             match_disp = f"{h_team} vs {a_team}" + ("" if (h_ok and a_ok) else " *")
+            ko_disp = fx["kickoff_hkt"]
+            if ev_id in live_badge_by_ev:
+                ko_disp = f"{ko_disp} ({live_badge_by_ev[ev_id]})"
 
             slate_rows.append({
                 "event_id": ev_id,
-                "Kickoff (HKT)": fx["kickoff_hkt"],
+                "Kickoff (HKT)": ko_disp,
                 "Match": match_disp,
                 "Signal": signal,
                 "HO Edge Tag": ho_tag,
@@ -732,7 +813,7 @@ with tab_slate:
 
             if staking["is_play"] and ho_info is not None:
                 actionable_cards.append({
-                    "Kickoff (HKT)": fx["kickoff_hkt"],
+                    "Kickoff (HKT)": ko_disp,
                     "Match": match_disp,
                     "Pick": f"{ho_info['short_code']} ({best_side} {hkjc_line:.1f})",
                     "HKJC Odds": round(best_odds, 2),
