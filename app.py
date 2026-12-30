@@ -2052,9 +2052,9 @@ with tab_diag:
 
     st.markdown("**Team-Corner Mean Weights ($\\log \\lambda_H, \\log \\lambda_A \\rightarrow \\lambda_{\\text{tot}} = \\lambda_H + \\lambda_A$): Validation (30/50) vs. Production (100%)**")
     st.caption(
-        f"Shared 8-param NB model fitted on 2×N stacked HC/AC rows with red-card down-weighting (0.35/0.50), "
-        f"score-state neutralization (Val γ = `{prod_meta.get('gamma_val', 0.0):+.4f}`, "
-        f"Prod γ = `{prod_meta.get('gamma_prod', 0.0):+.4f}`), and causal exposure-weighted opponent adjustment (`[0.80, 1.25]`)."
+        f"Shared 8-param NB model fitted on 2×N stacked HC/AC rows with score-state neutralization "
+        f"(Val γ = `{prod_meta.get('gamma_val', 0.0):+.4f}`, Prod γ = `{prod_meta.get('gamma_prod', 0.0):+.4f}`) "
+        f"and causal exposure-weighted opponent adjustment (`[0.80, 1.25]`)."
     )
     render_copyable_table(
         pd.DataFrame({

@@ -1075,7 +1075,7 @@ def add_rolling_team_features(
     eb_corner_shrink=5.0,
     eb_shot_shrink=4.0,
     lg_base_hl_days=120.0,
-    use_red_downweight=True,
+    use_red_downweight=False,
     w_red_asym=0.35,
     w_red_both=0.50,
     gamma_score=0.0,
@@ -1086,10 +1086,10 @@ def add_rolling_team_features(
     """
     Strictly causal day-by-day chronological EWMA builder with:
       1. Time-matched 120d-HL strictly-prior (< Date) league-venue baselines.
-      2. Red-card down-weighting (w_red_asym=0.35 / w_red_both=0.50) applied identically to stat & exposure EWMAs.
-      3. Score-state neutralization (global gamma fitted strictly on prior training slice; opposite sign for c_for vs c_ag).
-      4. Exposure-weighted opponent schedule adjustment: EWMA(c) / EWMA(lg_base * clip(r_opp_prior, 0.80, 1.25))
+      2. Score-state neutralization (global gamma fitted strictly on prior training slice; opposite sign for c_for vs c_ag).
+      3. Exposure-weighted opponent schedule adjustment: EWMA(c) / EWMA(lg_base * clip(r_opp_prior, 0.80, 1.25))
          — strictly causal (< Date) and free of Jensen's inequality inflation.
+      (Optional `use_red_downweight` defaults to False after ablation showed un-timestamped HR/AR hurts all splits.)
     """
     work = df.sort_values(
         ["Date", "league", "HomeTeam", "AwayTeam"], kind="mergesort"
@@ -1924,12 +1924,12 @@ def train_polyu_bundle(_raw_df: pd.DataFrame, n_rows: int, max_date_str: str) ->
     # Validation features use gamma_val (fitted strictly on Train 50% — zero Holdout peeking)
     feat_df, _, _ = add_rolling_team_features(
         df, window=10, venue_window=8, lg_base_hl_days=prod_hl_days,
-        use_red_downweight=True, gamma_score=gamma_val, use_opp_adj=True, min_prior=3,
+        use_red_downweight=False, gamma_score=gamma_val, use_opp_adj=True, min_prior=3,
     )
     # Production features & live team_stats use gamma_prod (fitted through latest historical match)
     feat_prod_df, team_stats, league_defaults = add_rolling_team_features(
         df, window=10, venue_window=8, lg_base_hl_days=prod_hl_days,
-        use_red_downweight=True, gamma_score=gamma_prod, use_opp_adj=True, min_prior=3,
+        use_red_downweight=False, gamma_score=gamma_prod, use_opp_adj=True, min_prior=3,
     )
 
     n = len(feat_df)
