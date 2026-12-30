@@ -66,6 +66,10 @@ TEAM_NAME_ALIASES = {
     "afc bournemouth": "Bournemouth",
     "crystal palace": "Crystal Palace",
     "aston villa": "Aston Villa",
+    "sunderland afc": "Sunderland",
+    "burnley fc": "Burnley",
+    "west bromwich albion": "West Brom",
+    "blackburn rovers": "Blackburn",
     # La Liga
     "atletico madrid": "Ath Madrid",
     "atletico de madrid": "Ath Madrid",
@@ -85,6 +89,10 @@ TEAM_NAME_ALIASES = {
     "ud las palmas": "Las Palmas",
     "cd leganes": "Leganes",
     "real valladolid": "Valladolid",
+    "real oviedo": "Oviedo",
+    "elche cf": "Elche",
+    "levante ud": "Levante",
+    "racing santander": "Santander",
     "girona fc": "Girona",
     "getafe cf": "Getafe",
     "sevilla fc": "Sevilla",
@@ -111,6 +119,10 @@ TEAM_NAME_ALIASES = {
     "venezia fc": "Venezia",
     "ac monza": "Monza",
     "empoli fc": "Empoli",
+    "us sassuolo": "Sassuolo",
+    "sassuolo calcio": "Sassuolo",
+    "pisa sc": "Pisa",
+    "us cremonese": "Cremonese",
     # Bundesliga
     "bayern munich": "Bayern Munich",
     "fc bayern munchen": "Bayern Munich",
@@ -138,6 +150,9 @@ TEAM_NAME_ALIASES = {
     "1 fc koln": "FC Koln",
     "fc cologne": "FC Koln",
     "hamburger sv": "Hamburg",
+    "sv elversberg": "Elversberg",
+    "fortuna dusseldorf": "Dusseldorf",
+    "fc schalke 04": "Schalke 04",
     # Ligue 1
     "paris saint germain": "Paris SG",
     "psg": "Paris SG",
@@ -163,6 +178,8 @@ TEAM_NAME_ALIASES = {
     "fc nantes": "Nantes",
     "montpellier hsc": "Montpellier",
     "angers sco": "Angers",
+    "fc metz": "Metz",
+    "fc lorient": "Lorient",
 }
 
 
@@ -1338,6 +1355,8 @@ def _evaluate_split(
         "actual_corners": y.astype(int),
         "pred_lambda": np.round(lam, 3),
         "pred_kappa": np.round(kap, 2),
+        "tg": np.round(enc_df["TG"].to_numpy(dtype=float), 3) if "TG" in enc_df.columns else np.nan,
+        "sup": np.round(enc_df["SUP"].to_numpy(dtype=float), 3) if "SUP" in enc_df.columns else np.nan,
         "base_league_mu": np.round(base_mu, 3),
         "error": np.round(err, 3),
     })
@@ -2010,8 +2029,20 @@ def _to_opt_int(val) -> int | None:
         return None
 
 
+_CLUB_NOISE_TOKENS = {
+    "fc", "cf", "sc", "sv", "us", "ac", "as", "ss", "rc", "rcd", "ud", "cd", "ca",
+    "afc", "cfc", "bc", "ssc", "acf", "vfl", "vfb", "tsg", "fsv", "deportivo", "calcio",
+    "1", "04", "05", "07", "96", "1846", "1899", "1907", "1913", "29",
+}
+
+
+def _strip_club_tokens(clean_key: str) -> str:
+    kept = [tok for tok in clean_key.split() if tok not in _CLUB_NOISE_TOKENS]
+    return " ".join(kept) if kept else clean_key
+
+
 def _espn_team_matches(bet_name: str, espn_name: str) -> bool:
-    """Match a ledger team name against an ESPN team displayName via aliases + fuzzy check."""
+    """Match a ledger/FD team name against an ESPN displayName via aliases, club-token stripping, and fuzzy check."""
     bk = _clean_name_key(bet_name)
     ek = _clean_name_key(espn_name)
     if not bk or not ek:
@@ -2020,7 +2051,13 @@ def _espn_team_matches(bet_name: str, espn_name: str) -> bool:
     e_canon = _clean_name_key(TEAM_NAME_ALIASES.get(ek, espn_name))
     if b_canon == e_canon:
         return True
+    b_core = _strip_club_tokens(b_canon)
+    e_core = _strip_club_tokens(e_canon)
+    if len(b_core) >= 4 and b_core == e_core:
+        return True
     if difflib.SequenceMatcher(None, b_canon, e_canon).ratio() >= 0.78:
+        return True
+    if len(b_core) >= 4 and len(e_core) >= 4 and difflib.SequenceMatcher(None, b_core, e_core).ratio() >= 0.84:
         return True
     return False
 

@@ -2157,6 +2157,20 @@ with tab_ht:
                     if bp.get("line") is not None:
                         pre_corner_line = float(bp["line"])
                     break
+        else:
+            # Fallback to daily_corner_scans if kickoff already passed and fixture rotated out
+            for sc in st.session_state.get("daily_corner_scans", []):
+                if isinstance(sc, dict) and sc.get("home_team") == h_tm and sc.get("away_team") == a_tm:
+                    if sc.get("mu_total") is not None:
+                        pre_mu = round(float(sc["mu_total"]), 2)
+                        pre_sup = round(float(sc["sup"]), 2) if sc.get("sup") is not None else None
+                        pre_kap = round(float(sc["kappa"]), 2) if sc.get("kappa") is not None else None
+                        pre_tg = round(float(sc["tg"]), 2) if sc.get("tg") is not None else None
+                        anchor_src = "daily_cache"
+                        bp = sc.get("best_play") or {}
+                        if bp.get("line") is not None:
+                            pre_corner_line = float(bp["line"])
+                    break
 
         st.markdown(f"#### {h_tm} vs {a_tm} — `{active_rec.get('_clock_detail', '')}`")
         m1, m2, m3, m4, m5 = st.columns(5)

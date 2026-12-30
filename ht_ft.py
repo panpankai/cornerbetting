@@ -493,6 +493,55 @@ def get_synced_ft_match_keys(df_ht: pd.DataFrame) -> set[str]:
     return set(df_ht.loc[mask, "match_key"].astype(str).tolist())
 
 
+def patch_ht_ft_anchors(anchor_patches: list[dict]) -> tuple[int, str]:
+    """
+    Non-destructively backfill missing pre-match anchor columns (`pre_match_mu`, `pre_match_kappa`,
+    `pre_match_sup`, `pre_match_pinnacle_tg`, `pre_match_corner_line`, `anchor_source`) onto
+    existing `match_ht_ft_stats` rows by `match_key` without touching any HT/FT or HKJC columns.
+    """
+    if not anchor_patches:
+        return 0, "No missing pre-match anchors to patch."
+    url, key = _get_supabase_creds()
+    if not url or not key:
+        return 0, "Missing Supabase credentials."
+
+    now_iso = pd.Timestamp.utcnow().isoformat()
+    ok_cnt = 0
+    errors = []
+    for item in anchor_patches:
+        mk = str(item.get("match_key") or "").strip()
+        if not mk:
+            continue
+        body = {
+            k: _clean_value(v)
+            for k, v in item.items()
+            if k in ANCHOR_COLS and _clean_value(v) is not None
+        }
+        if not body:
+            continue
+        body["updated_at_utc"] = now_iso
+        try:
+            resp = requests.patch(
+                f"{url}/rest/v1/{HT_FT_TABLE}",
+                headers=_headers(key, prefer="return=minimal"),
+                params={"match_key": f"eq.{mk}"},
+                json=body,
+                timeout=15,
+            )
+            if resp.status_code in (200, 204):
+                ok_cnt += 1
+            else:
+                errors.append(f"{mk}: HTTP {resp.status_code}")
+        except Exception as e:
+            errors.append(f"{mk}: {e}")
+
+    if errors and ok_cnt == 0:
+        return 0, f"Anchor patch failed: {' | '.join(errors[:5])}"
+    if errors:
+        return ok_cnt, f"Patched {ok_cnt}/{len(anchor_patches)} anchor row(s). Errors: {' | '.join(errors[:3])}"
+    return ok_cnt, f"Backfilled pre-match anchors on {ok_cnt} existing row(s)."
+
+
 def upsert_ht_ft_stats_from_sync(records: list[dict], existing_keys: set[str] | None = None) -> tuple[int, str]:
     """
     Non-destructive upsert used by GitHub Actions / backfill_ht_ft.py.

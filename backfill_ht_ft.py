@@ -5,18 +5,22 @@ from datetime import timedelta
 
 import pandas as pd
 
-from db import _get_supabase_creds, make_match_key
+from db import _get_supabase_creds, load_bets, load_scan_snapshot, make_match_key
 from ht_ft import (
     fetch_espn_match_ht_ft,
     fetch_espn_scoreboard_events,
     get_synced_ft_match_keys,
     load_ht_ft_stats,
+    patch_ht_ft_anchors,
     upsert_ht_ft_stats_from_sync,
 )
 from model import (
     LEAGUE_CONFIG,
     _espn_team_matches,
+    extract_tg_sup,
     fetch_all_football_data,
+    get_team_venue_shots,
+    get_team_venue_stats,
     normalize_team_name,
     now_hkt,
     train_polyu_bundle,
@@ -36,30 +40,151 @@ def _build_eval_anchor_index(eval_df: pd.DataFrame) -> dict:
     idx = {}
     if eval_df.empty:
         return idx
+    has_tg = "tg" in eval_df.columns
+    has_sup = "sup" in eval_df.columns
     for row in eval_df.itertuples(index=False):
         key = (str(row.league), str(row.date))
-        idx.setdefault(key, []).append({
+        rec = {
             "home": str(row.home),
             "away": str(row.away),
             "mu": float(row.pred_lambda),
             "kappa": float(row.pred_kappa),
-        })
+            "source": "eval_walk_forward",
+        }
+        if has_tg and pd.notna(row.tg):
+            rec["tg"] = float(row.tg)
+        if has_sup and pd.notna(row.sup):
+            rec["sup"] = float(row.sup)
+        idx.setdefault(key, []).append(rec)
     return idx
 
 
-def _lookup_anchor(anchor_idx: dict, league: str, match_date_utc: str, home: str, away: str) -> dict:
+def _build_fallback_anchor_index(bundle: dict | None) -> dict:
+    """
+    Same-day fallback anchor index built from `fixture_scan_cache` (daily Odds API scans)
+    and `corner_bets`, used when ESPN already has a finished match before football-data.co.uk publishes it.
+    """
+    idx = {}
+    try:
+        snap, _ = load_scan_snapshot()
+        payload = (snap or {}).get("payload")
+        if isinstance(payload, dict):
+            for sc in (payload.get("corner_scans") or []):
+                if not isinstance(sc, dict) or sc.get("mu_total") is None:
+                    continue
+                key = (str(sc.get("league", "")), str(sc.get("match_date", ""))[:10])
+                bp = sc.get("best_play") or {}
+                idx.setdefault(key, []).append({
+                    "home": str(sc.get("home_team", "")),
+                    "away": str(sc.get("away_team", "")),
+                    "mu": float(sc["mu_total"]),
+                    "kappa": float(sc["kappa"]) if sc.get("kappa") is not None else None,
+                    "tg": float(sc["tg"]) if sc.get("tg") is not None else None,
+                    "sup": float(sc["sup"]) if sc.get("sup") is not None else None,
+                    "corner_line": float(bp["line"]) if bp.get("line") is not None else None,
+                    "source": "daily_cache",
+                })
+            if bundle:
+                model = bundle["prod_model"]
+                encoder = bundle["prod_encoder"]
+                team_stats = bundle["team_stats"]
+                league_defaults = bundle["league_defaults"]
+                for lg, fx_list in (payload.get("fixtures_by_league") or {}).items():
+                    if not isinstance(fx_list, list):
+                        continue
+                    for fx in fx_list:
+                        if not isinstance(fx, dict):
+                            continue
+                        try:
+                            tg, sup = extract_tg_sup(
+                                [fx["odds_h"], fx["odds_d"], fx["odds_a"]],
+                                [fx["odds_o"], fx["odds_u"]],
+                                goal_line=fx.get("goal_line", 2.5),
+                            )
+                            hf, ha, _, _ = get_team_venue_stats(team_stats, league_defaults, lg, fx["home_team"], side="H")
+                            af, aa, _, _ = get_team_venue_stats(team_stats, league_defaults, lg, fx["away_team"], side="A")
+                            hsf, hsa = get_team_venue_shots(team_stats, league_defaults, lg, fx["home_team"], side="H")
+                            asf, asa = get_team_venue_shots(team_stats, league_defaults, lg, fx["away_team"], side="A")
+                            pm = model.predict_fixture(
+                                encoder, lg, tg, sup, hf, ha, af, aa,
+                                home_shots_for=hsf, home_shots_ag=hsa,
+                                away_shots_for=asf, away_shots_ag=asa,
+                                league_defaults=league_defaults,
+                            )
+                            key = (str(lg), str(fx.get("match_date", ""))[:10])
+                            idx.setdefault(key, []).append({
+                                "home": str(fx["home_team"]),
+                                "away": str(fx["away_team"]),
+                                "mu": float(pm["mu_total"]),
+                                "kappa": float(pm["kappa"]),
+                                "tg": float(tg),
+                                "sup": float(sup),
+                                "source": "daily_cache",
+                            })
+                        except Exception:
+                            continue
+    except Exception:
+        pass
+
+    try:
+        df_bets, _ = load_bets()
+        if not df_bets.empty:
+            for row in df_bets.itertuples(index=False):
+                mu_val = getattr(row, "model_exp_corners", None)
+                if pd.isna(mu_val):
+                    continue
+                key = (str(row.league), str(row.match_date)[:10])
+                rec = {
+                    "home": str(row.home_team),
+                    "away": str(row.away_team),
+                    "mu": float(mu_val),
+                    "kappa": None,
+                    "source": "corner_bets_log",
+                }
+                if pd.notna(getattr(row, "tg", None)):
+                    rec["tg"] = float(row.tg)
+                if pd.notna(getattr(row, "sup", None)):
+                    rec["sup"] = float(row.sup)
+                if pd.notna(getattr(row, "line", None)):
+                    rec["corner_line"] = float(row.line)
+                idx.setdefault(key, []).append(rec)
+    except Exception:
+        pass
+
+    return idx
+
+
+def _lookup_anchor(
+    anchor_idx: dict,
+    league: str,
+    match_date_utc: str,
+    home: str,
+    away: str,
+    fallback_idx: dict | None = None,
+) -> dict:
     dt = pd.to_datetime(match_date_utc, errors="coerce")
     if pd.isna(dt):
         return {}
-    for offset in (0, -1, 1):
-        d_str = (dt + pd.Timedelta(days=offset)).strftime("%Y-%m-%d")
-        for cand in anchor_idx.get((league, d_str), []):
-            if _espn_team_matches(cand["home"], home) and _espn_team_matches(cand["away"], away):
-                return {
-                    "pre_match_mu": round(cand["mu"], 3),
-                    "pre_match_kappa": round(cand["kappa"], 2),
-                    "anchor_source": "eval_walk_forward",
-                }
+    for src_idx in (anchor_idx, fallback_idx or {}):
+        if not src_idx:
+            continue
+        for offset in (0, -1, 1):
+            d_str = (dt + pd.Timedelta(days=offset)).strftime("%Y-%m-%d")
+            for cand in src_idx.get((league, d_str), []):
+                if _espn_team_matches(cand["home"], home) and _espn_team_matches(cand["away"], away):
+                    out = {
+                        "pre_match_mu": round(cand["mu"], 3),
+                        "anchor_source": cand.get("source", "eval_walk_forward"),
+                    }
+                    if cand.get("kappa") is not None:
+                        out["pre_match_kappa"] = round(cand["kappa"], 2)
+                    if cand.get("sup") is not None:
+                        out["pre_match_sup"] = round(cand["sup"], 3)
+                    if cand.get("tg") is not None:
+                        out["pre_match_pinnacle_tg"] = round(cand["tg"], 3)
+                    if cand.get("corner_line") is not None:
+                        out["pre_match_corner_line"] = round(cand["corner_line"], 2)
+                    return out
     return {}
 
 
@@ -94,10 +219,11 @@ def main() -> int:
     all_existing_keys = set(df_existing["match_key"].astype(str).tolist()) if (not df_existing.empty and "match_key" in df_existing.columns) else set()
     print(f"[HT-FT SYNC] Existing rows={len(all_existing_keys)} | ft_stats_synced={len(synced_keys)}")
 
-    # Build point-in-time walk-forward anchor lookup from football-data.co.uk + causal bundle
+    # Build point-in-time walk-forward anchor lookup from football-data.co.uk + same-day cache fallback
     raw_fn = getattr(fetch_all_football_data, "__wrapped__", fetch_all_football_data)
     train_fn = getattr(train_polyu_bundle, "__wrapped__", train_polyu_bundle)
     raw_df, _ = raw_fn()
+    bundle = None
     team_stats = {}
     anchor_idx = {}
     if not raw_df.empty:
@@ -105,6 +231,40 @@ def main() -> int:
         team_stats = bundle["team_stats"]
         anchor_idx = _build_eval_anchor_index(bundle["eval_predictions"])
         print(f"[HT-FT SYNC] Walk-forward anchor index ready ({len(bundle['eval_predictions'])} historical rows).")
+    fallback_idx = _build_fallback_anchor_index(bundle)
+
+    # Self-heal existing rows whose `pre_match_mu` or `pre_match_sup` was empty on an earlier sync
+    # (e.g., ESPN finished before football-data.co.uk published the match, or alias added later).
+    if not df_existing.empty and "match_key" in df_existing.columns:
+        patches = []
+        for row in df_existing.itertuples(index=False):
+            mu_missing = pd.isna(getattr(row, "pre_match_mu", None))
+            sup_missing = pd.isna(getattr(row, "pre_match_sup", None))
+            if not (mu_missing or sup_missing):
+                continue
+            anc = _lookup_anchor(
+                anchor_idx,
+                str(getattr(row, "league", "")),
+                str(getattr(row, "match_date_utc", "")),
+                str(getattr(row, "home_team", "")),
+                str(getattr(row, "away_team", "")),
+                fallback_idx=fallback_idx,
+            )
+            if not anc:
+                continue
+            # Only patch columns that are currently NULL so existing live anchors aren't overwritten
+            patch_rec = {"match_key": str(row.match_key)}
+            for col_k, val_k in anc.items():
+                if col_k == "anchor_source":
+                    if mu_missing:
+                        patch_rec[col_k] = val_k
+                elif pd.isna(getattr(row, col_k, None)):
+                    patch_rec[col_k] = val_k
+            if len(patch_rec) > 1:
+                patches.append(patch_rec)
+        if patches:
+            p_cnt, p_msg = patch_ht_ft_anchors(patches)
+            print(f"[ANCHOR HEAL] {p_msg} (patched={p_cnt}/{len(patches)})")
 
     today_utc = now_hkt().date()
     records = []
@@ -154,7 +314,10 @@ def main() -> int:
                 if not rec or not rec.get("ft_stats_synced"):
                     continue
 
-                anchor = _lookup_anchor(anchor_idx, lg, rec["match_date_utc"], rec["home_team"], rec["away_team"])
+                anchor = _lookup_anchor(
+                    anchor_idx, lg, rec["match_date_utc"], rec["home_team"], rec["away_team"],
+                    fallback_idx=fallback_idx,
+                )
                 rec.update(anchor)
 
                 if rec.get("split_verified"):
