@@ -1849,20 +1849,19 @@ def evaluate_holdout_play_worth(
         tier, tag = "amber", "🟡 Standard"
 
     ho_wr_cell = f"{ref_code}: {pct:.1f}% ({w}/{n})" if pd.notna(pct) else f"{ref_code}: {model_wn}"
-    ho_sim_roi_cell = f"Sim {ho_sim_roi:+.1f}%" if pd.notna(ho_sim_roi) else "—"
+    ho_sim_roi_cell = f"{ho_sim_roi:+.1f}%" if pd.notna(ho_sim_roi) else "—"
 
     if has_odds and pd.notna(be):
         o_f = float(offered_odds)
         be_f = float(be)
-        roi_part = f" ({ho_roi_at_odds:+.1f}%)" if pd.notna(ho_roi_at_odds) else ""
         if o_f - be_f > 0.004:
-            odds_vs_be_cell = f"🟢 ▲ {o_f:.2f} vs {be_f:.2f}{roi_part}"
+            odds_vs_be_cell = f"🟢{be_f:.2f}"
         elif o_f - be_f < -0.004:
-            odds_vs_be_cell = f"🔴 ▼ {o_f:.2f} vs {be_f:.2f}{roi_part}"
+            odds_vs_be_cell = f"🔴{be_f:.2f}"
         else:
-            odds_vs_be_cell = f"⚪ = {o_f:.2f} vs {be_f:.2f}{roi_part}"
+            odds_vs_be_cell = f"⚪{be_f:.2f}"
     elif pd.notna(be):
-        odds_vs_be_cell = f"BE {float(be):.2f}"
+        odds_vs_be_cell = f"{float(be):.2f}"
     else:
         odds_vs_be_cell = "—"
 
