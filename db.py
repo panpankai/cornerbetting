@@ -483,3 +483,61 @@ def load_scan_snapshot() -> tuple[dict | None, str | None]:
         return None, f"Snapshot read error ({resp.status_code}): {resp.text[:220]}"
     except Exception as e:
         return None, f"Snapshot read error: {e}"
+
+
+def load_hkjc_prematch_cache() -> dict:
+    """Load persisted pre-match HKJC CHL odds map ({match_key: {line, over, under, ...}}) from Supabase."""
+    url, key = _get_supabase_creds()
+    if not url or not key:
+        return {}
+    try:
+        resp = requests.get(
+            f"{url}/rest/v1/{CACHE_TABLE}",
+            headers=_headers(key),
+            params={"id": "eq.hkjc_prematch", "select": "payload"},
+            timeout=10,
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            if data and isinstance(data[0].get("payload"), dict):
+                return data[0]["payload"]
+    except Exception:
+        pass
+    return {}
+
+
+def save_hkjc_prematch_cache(odds_map: dict, updated_at_hkt: str) -> tuple[bool, str]:
+    """Persist frozen pre-match HKJC CHL odds into fixture_scan_cache (id='hkjc_prematch') so they survive kickoff."""
+    url, key = _get_supabase_creds()
+    if not url or not key:
+        return False, "Missing Supabase credentials."
+    # Prune entries older than 7 days to keep JSON compact
+    cutoff_str = (pd.Timestamp.utcnow() - pd.Timedelta(days=7)).strftime("%Y-%m-%d")
+    pruned = {}
+    for mk, rec in (odds_map or {}).items():
+        if not isinstance(rec, dict):
+            continue
+        md = str(rec.get("match_date") or "")
+        if md and md < cutoff_str:
+            continue
+        pruned[str(mk)] = rec
+
+    body = {
+        "id": "hkjc_prematch",
+        "scanned_at_hkt": str(updated_at_hkt),
+        "credits_remaining": None,
+        "payload": _sanitize_json(pruned),
+    }
+    try:
+        resp = requests.post(
+            f"{url}/rest/v1/{CACHE_TABLE}",
+            headers=_headers(key, prefer="resolution=merge-duplicates,return=representation"),
+            params={"on_conflict": "id"},
+            json=body,
+            timeout=10,
+        )
+        if resp.status_code in (200, 201):
+            return True, f"Saved {len(pruned)} pre-match HKJC snapshot(s)."
+        return False, f"HKJC cache save failed ({resp.status_code}): {resp.text[:180]}"
+    except Exception as e:
+        return False, f"HKJC cache save error: {e}"

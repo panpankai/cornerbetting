@@ -14,8 +14,10 @@ from db import (
     get_logged_auto_match_keys,
     insert_bets,
     load_bets,
+    load_hkjc_prematch_cache,
     load_scan_snapshot,
     make_match_key,
+    save_hkjc_prematch_cache,
     update_bet,
 )
 from ht_ft import (
@@ -292,8 +294,10 @@ def _fetch_hkjc_chl_cached(custom_query: str = "") -> tuple[list[dict], str]:
 
 def _auto_hydrate_hkjc_odds(team_stats: dict, custom_query: str = "", force: bool = False) -> None:
     """
-    Automatically fetch live HKJC CHL lines and match them across all loaded leagues on page open
-    (0 API credits), preserving any manual user edits unless `force=True`.
+    Automatically fetch HKJC CHL lines across all loaded leagues on page open (0 API credits):
+      - Pre-match (`PREEVENT`) lines are saved to Supabase (`hkjc_prematch`) so they stay frozen after kickoff.
+      - In-play (`FIRSTHALF`/`HALFTIME`/`SECONDHALF`) matches update ONLY live `running_corners` for display
+        and NEVER overwrite the original pre-match HKJC odds/Signal.
     """
     if st.session_state.get("hkjc_hydrated") and not force:
         return
@@ -301,18 +305,20 @@ def _auto_hydrate_hkjc_odds(team_stats: dict, custom_query: str = "", force: boo
     if force:
         _fetch_hkjc_chl_cached.clear()
 
+    prematch_cache = load_hkjc_prematch_cache()
     hkjc_rows, hkjc_msg = _fetch_hkjc_chl_cached(custom_query or "")
     st.session_state["hkjc_hydrated"] = True
 
     if not hkjc_rows:
         st.session_state["hkjc_last_preview"] = []
-        st.session_state["hkjc_matched_by_league"] = {}
         lvl = "warning" if ("403" in hkjc_msg or "400" in hkjc_msg or "schema" in hkjc_msg.lower()) else "info"
         st.session_state["hkjc_fetch_status"] = (lvl, hkjc_msg)
-        return
+    else:
+        st.session_state["hkjc_last_preview"] = hkjc_rows
 
-    st.session_state["hkjc_last_preview"] = hkjc_rows
     matched_by_lg: dict[str, int] = {}
+    cache_dirty = False
+    now_str = now_hkt().strftime("%Y-%m-%d %H:%M HKT")
 
     for lg, loaded_fx in st.session_state.get("fixtures_by_league", {}).items():
         if not loaded_fx:
@@ -324,7 +330,7 @@ def _auto_hydrate_hkjc_odds(team_stats: dict, custom_query: str = "", force: boo
             fx_lookup.setdefault((fx["home_team"], fx["away_team"]), []).append(fx)
 
         cnt = 0
-        for row in hkjc_rows:
+        for row in (hkjc_rows or []):
             h_norm, _ = normalize_team_name(row.get("raw_home", row.get("home", "")), known_lg_teams)
             a_norm, _ = normalize_team_name(row.get("raw_away", row.get("away", "")), known_lg_teams)
             cands = fx_lookup.get((h_norm, a_norm), [])
@@ -332,28 +338,75 @@ def _auto_hydrate_hkjc_odds(team_stats: dict, custom_query: str = "", force: boo
                 continue
             target_fx = cands[0]
             ev_id = target_fx["event_id"]
+            mk = make_match_key(lg, target_fx["match_date"], target_fx["home_team"], target_fx["away_team"])
+
+            if row.get("is_inplay"):
+                # Live match: capture running corners only; NEVER overwrite frozen pre-match HKJC odds!
+                if row.get("running_corners") is not None:
+                    st.session_state["hkjc_live_corners"][ev_id] = int(row["running_corners"])
+                continue
+
             existing_in = st.session_state["hkjc_inputs"].get(ev_id, {})
+            new_ln = float(row["hkjc_line"])
+            new_o = float(row["hkjc_over"]) if row.get("hkjc_over") else np.nan
+            new_u = float(row["hkjc_under"]) if row.get("hkjc_under") else np.nan
+
+            # Persist pre-match HKJC odds to Supabase cache so they survive page reload after kickoff
+            old_pm = prematch_cache.get(mk) or {}
+            cand_pm = {
+                "line": new_ln,
+                "over": None if pd.isna(new_o) else new_o,
+                "under": None if pd.isna(new_u) else new_u,
+                "match_date": target_fx["match_date"],
+                "updated_hkt": now_str,
+            }
+            if (
+                old_pm.get("line") != cand_pm["line"]
+                or old_pm.get("over") != cand_pm["over"]
+                or old_pm.get("under") != cand_pm["under"]
+            ):
+                prematch_cache[mk] = cand_pm
+                cache_dirty = True
+
             if not force and existing_in.get("manual"):
                 cnt += 1
                 continue
             st.session_state["hkjc_inputs"][ev_id] = {
-                "line": float(row["hkjc_line"]),
-                "over": float(row["hkjc_over"]) if row.get("hkjc_over") else np.nan,
-                "under": float(row["hkjc_under"]) if row.get("hkjc_under") else np.nan,
-                "is_inplay": bool(row.get("is_inplay", False)),
-                "match_status": row.get("match_status"),
-                "running_corners": row.get("running_corners"),
+                "line": new_ln,
+                "over": new_o,
+                "under": new_u,
                 "manual": False,
             }
             cnt += 1
+
+        # Restore frozen pre-match HKJC odds from Supabase for any already-live match after page reload
+        for fx in loaded_fx:
+            ev_id = fx["event_id"]
+            if ev_id in st.session_state["hkjc_inputs"]:
+                continue
+            mk = make_match_key(lg, fx["match_date"], fx["home_team"], fx["away_team"])
+            pm_saved = prematch_cache.get(mk)
+            if isinstance(pm_saved, dict) and pm_saved.get("line") is not None:
+                st.session_state["hkjc_inputs"][ev_id] = {
+                    "line": float(pm_saved["line"]),
+                    "over": float(pm_saved["over"]) if pm_saved.get("over") is not None else np.nan,
+                    "under": float(pm_saved["under"]) if pm_saved.get("under") is not None else np.nan,
+                    "manual": False,
+                }
+                cnt += 1
+
         matched_by_lg[lg] = cnt
+
+    if cache_dirty:
+        save_hkjc_prematch_cache(prematch_cache, now_str)
 
     st.session_state["hkjc_matched_by_league"] = matched_by_lg
     tot_matched = sum(matched_by_lg.values())
-    st.session_state["hkjc_fetch_status"] = (
-        "success" if tot_matched > 0 else "info",
-        f"{hkjc_msg} Auto-matched {tot_matched} Big Five fixture(s).",
-    )
+    if hkjc_rows:
+        st.session_state["hkjc_fetch_status"] = (
+            "success" if tot_matched > 0 else "info",
+            f"{hkjc_msg} Auto-matched {tot_matched} Big Five fixture(s).",
+        )
 
 
 _inject_copy_table_css()
@@ -368,6 +421,9 @@ if "fixtures_by_league" not in st.session_state:
 
 if "hkjc_inputs" not in st.session_state:
     st.session_state["hkjc_inputs"] = {}
+
+if "hkjc_live_corners" not in st.session_state:
+    st.session_state["hkjc_live_corners"] = {}
 
 if "odds_api_meta" not in st.session_state:
     st.session_state["odds_api_meta"] = {}
@@ -647,7 +703,6 @@ with tab_slate:
 
     fixtures = []
     live_badge_by_ev: dict[str, str] = {}
-    live_elapsed_by_ev: dict[str, float] = {}
     for fx, hrs_diff in parsed_fx_meta:
         if hrs_diff is None:
             fixtures.append(fx)
@@ -670,19 +725,10 @@ with tab_slate:
                 sd = espn_hit["short_detail"]
                 badge = f"⚪ {sd or 'Pre'}" if espn_hit["state"] == "pre" else f"🔵 {sd or 'LIVE'}"
                 live_badge_by_ev[fx["event_id"]] = badge
-                sd_up = sd.upper()
-                if espn_hit["state"] == "pre":
-                    live_elapsed_by_ev[fx["event_id"]] = 0.0
-                elif "HT" in sd_up or "HALF" in sd_up:
-                    live_elapsed_by_ev[fx["event_id"]] = 45.0
-                else:
-                    m_min = re.search(r"(\d+)", sd)
-                    live_elapsed_by_ev[fx["event_id"]] = float(m_min.group(1)) if m_min else max(1.0, min(88.0, -hrs_diff * 60.0))
                 fixtures.append(fx)
             elif hrs_diff >= -2.1:
                 # Fallback if ESPN scoreboard didn't match: keep visible for ~126 min post-kickoff
                 live_badge_by_ev[fx["event_id"]] = "🔵 LIVE"
-                live_elapsed_by_ev[fx["event_id"]] = max(1.0, min(88.0, -hrs_diff * 60.0))
                 fixtures.append(fx)
 
     if not fixtures and st.session_state["hkjc_last_preview"]:
@@ -742,30 +788,12 @@ with tab_slate:
             has_o = pd.notna(hkjc_over) and float(hkjc_over) > 1.0
             has_u = pd.notna(hkjc_under) and float(hkjc_under) > 1.0
 
-            is_live_match = (ev_id in live_badge_by_ev) or bool(saved.get("is_inplay", False))
-            run_c = saved.get("running_corners")
+            is_live_match = ev_id in live_badge_by_ev
+            run_c = st.session_state["hkjc_live_corners"].get(ev_id)
 
-            if is_live_match and run_c is not None:
-                # Live Neutral Remaining-Time projection (45% 1H / 55% 2H split) so live HKJC lines are priced honestly
-                t_el = float(live_elapsed_by_ev.get(ev_id, 25.0))
-                if t_el <= 0.0:
-                    f_rem = 1.0
-                elif t_el <= 45.0:
-                    f_rem = max(0.55, 1.0 - 0.45 * (t_el / 45.0))
-                else:
-                    f_rem = 0.55 * max(0.04, (90.0 - min(t_el, 88.0)) / 45.0)
-                lam_rem = max(0.25, pred["mu_total"] * f_rem)
-                kap_rem = max(4.0, pred["kappa"] * f_rem)
-                rem_ln = float(hkjc_line) - float(run_c)
-                if rem_ln <= 0.0:
-                    p_o, p_u, p_push = 1.0, 0.0, 0.0
-                else:
-                    p_o, p_u, p_push = model.prob_ou(lam_rem, kap_rem, rem_ln)
-                live_exp_ft = float(run_c) + lam_rem
-            else:
-                p_o, p_u, p_push = model.prob_ou(pred["mu_total"], pred["kappa"], hkjc_line)
-                live_exp_ft = None
-
+            # Always evaluate Signal / HO Edge Tag / HO 20% Win% / HO Sim ROI / HKJC vs BE
+            # using the original pre-match model & frozen pre-match HKJC odds (never altered by live odds).
+            p_o, p_u, p_push = model.prob_ou(pred["mu_total"], pred["kappa"], hkjc_line)
             ev_o = calculate_ev(p_o, float(hkjc_over), p_push) if has_o else np.nan
             ev_u = calculate_ev(p_u, float(hkjc_under), p_push) if has_u else np.nan
 
@@ -782,29 +810,7 @@ with tab_slate:
             odds_vs_be_cell = "—"
             ho_info = None
 
-            if is_live_match:
-                staking = {"is_play": False, "confidence_tier": "Live In-Play", "kelly_pct": 0.0, "flat_stake": 0.0, "conf_stake": 0.0}
-                if best_side is not None and pd.notna(best_prob) and best_prob > 0:
-                    ho_info = evaluate_holdout_play_worth(
-                        bundle,
-                        selected_league,
-                        hkjc_line,
-                        best_side,
-                        best_prob,
-                        offered_odds=best_odds,
-                        vig_margin=0.07,
-                    )
-                    ho_tag = ho_info["tag"]
-                    ho_wr_cell = ho_info["ho_wr_cell"]
-                    ho_sim_roi_cell = ho_info["ho_sim_roi_cell"]
-                    live_be = 1.0 / best_prob
-                    odds_vs_be_cell = f"{'🟢' if best_odds >= live_be else '🔴'}{live_be:.2f}"
-                    side_ch = "b" if best_side == "Over" else "s"
-                    ln_lbl = f"{hkjc_line:.1f}".rstrip("0").rstrip(".") + side_ch
-                    signal = f"🔵 Live {ln_lbl} ({best_ev:+.1f}%)" if pd.notna(best_ev) else f"🔵 Live {ln_lbl}"
-                else:
-                    signal = "🔵 In-Play (No HKJC)"
-            elif best_side is not None:
+            if best_side is not None:
                 ho_info = evaluate_holdout_play_worth(
                     bundle,
                     selected_league,
@@ -830,7 +836,7 @@ with tab_slate:
                     signal = "PASS"
             else:
                 staking = {"is_play": False, "confidence_tier": "Awaiting HKJC", "kelly_pct": 0.0, "flat_stake": 0.0, "conf_stake": 0.0}
-                signal = "Awaiting HKJC"
+                signal = "No Pre-Match HKJC" if is_live_match else "Awaiting HKJC"
 
             hp = profiles.get(h_team, {})
             ap = profiles.get(a_team, {})
@@ -842,18 +848,9 @@ with tab_slate:
 
             match_disp = f"{h_team} vs {a_team}" + ("" if (h_ok and a_ok) else " *")
             ko_disp = fx["kickoff_hkt"]
-            if ev_id in live_badge_by_ev:
+            if is_live_match:
                 c_part = f" · C={int(run_c)}" if run_c is not None else ""
                 ko_disp = f"{ko_disp} ({live_badge_by_ev[ev_id]}{c_part})"
-            elif is_live_match:
-                c_part = f" · C={int(run_c)}" if run_c is not None else ""
-                ko_disp = f"{ko_disp} (🔵 LIVE{c_part})"
-
-            exp_disp = (
-                f"{pred['mu_total']:.2f} → {live_exp_ft:.1f}"
-                if (is_live_match and live_exp_ft is not None)
-                else f"{pred['mu_total']:.2f}"
-            )
 
             slate_rows.append({
                 "event_id": ev_id,
@@ -866,7 +863,7 @@ with tab_slate:
                 "HKJC vs BE": odds_vs_be_cell,
                 "TG": round(tg, 2),
                 "SUP": round(sup, 2),
-                "Exp Total": exp_disp,
+                "Exp Total": round(pred["mu_total"], 2),
                 "Fair 9.5 (O/U)": f"{f95_o:.2f} / {f95_u:.2f}" if pd.notna(f95_o) and pd.notna(f95_u) else "—",
                 "Fair 10.5 (O/U)": f"{f105_o:.2f} / {f105_u:.2f}" if pd.notna(f105_o) and pd.notna(f105_u) else "—",
                 "Comb Shots/G": round(comb_shots, 1) if pd.notna(comb_shots) else np.nan,
@@ -879,7 +876,7 @@ with tab_slate:
                 "Conf Stake": staking["conf_stake"],
             })
 
-            if staking["is_play"] and ho_info is not None:
+            if staking["is_play"] and ho_info is not None and not is_live_match:
                 actionable_cards.append({
                     "Kickoff (HKT)": ko_disp,
                     "Match": match_disp,
@@ -972,7 +969,7 @@ with tab_slate:
                 column_config={
                     "TG": st.column_config.NumberColumn("TG", format="%.2f"),
                     "SUP": st.column_config.NumberColumn("SUP", format="%+.2f"),
-                    "Exp Total": st.column_config.TextColumn("Exp Total"),
+                    "Exp Total": st.column_config.NumberColumn("Exp Total", format="%.2f"),
                     "HKJC Line": st.column_config.NumberColumn("HKJC Line", min_value=5.5, max_value=16.5, step=0.5, format="%.1f"),
                     "HKJC Over": st.column_config.NumberColumn("HKJC Over", min_value=1.01, max_value=15.0, step=0.01, format="%.2f"),
                     "HKJC Under": st.column_config.NumberColumn("HKJC Under", min_value=1.01, max_value=15.0, step=0.01, format="%.2f"),

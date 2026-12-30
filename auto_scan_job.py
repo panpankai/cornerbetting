@@ -9,7 +9,9 @@ from db import (
     get_logged_auto_match_keys,
     insert_bets,
     load_bets,
+    load_hkjc_prematch_cache,
     make_match_key,
+    save_hkjc_prematch_cache,
     save_scan_snapshot,
     update_bet,
 )
@@ -20,12 +22,14 @@ from model import (
     extract_tg_sup,
     fetch_all_football_data,
     fetch_event_corners_odds,
+    fetch_hkjc_corners_beta,
     fetch_latest_results_fresh,
     fetch_upcoming_fixtures_and_odds,
     find_espn_result_for_bet,
     find_match_result_for_bet,
     get_team_venue_shots,
     get_team_venue_stats,
+    normalize_team_name,
     now_hkt,
     pick_best_corner_play,
     train_polyu_bundle,
@@ -356,6 +360,43 @@ def main() -> int:
     }
     ok_snap, snap_msg = save_scan_snapshot(run_ts, snapshot_payload, credits_remaining=last_rem)
     print(f"[CACHE] {snap_msg} (ok={ok_snap})")
+
+    # Best-effort pre-match HKJC CHL snapshot (0 API credits) so pre-match odds stay frozen after kickoff
+    try:
+        hkjc_rows, hkjc_msg = fetch_hkjc_corners_beta(preevent_only=True)
+        if hkjc_rows:
+            pm_cache = load_hkjc_prematch_cache()
+            matched_pm = 0
+            for lg, fx_list in fixtures_by_league.items():
+                known_lg = list(team_stats.get(lg, {}).keys())
+                fx_map = {}
+                for fx in fx_list:
+                    fx_map.setdefault((fx["home_team"], fx["away_team"]), []).append(fx)
+                for r_hk in hkjc_rows:
+                    hn, _ = normalize_team_name(r_hk.get("raw_home", r_hk.get("home", "")), known_lg)
+                    an, _ = normalize_team_name(r_hk.get("raw_away", r_hk.get("away", "")), known_lg)
+                    cands = fx_map.get((hn, an), [])
+                    if not cands:
+                        continue
+                    tfx = cands[0]
+                    mk_pm = make_match_key(lg, tfx["match_date"], tfx["home_team"], tfx["away_team"])
+                    pm_cache[mk_pm] = {
+                        "line": float(r_hk["hkjc_line"]),
+                        "over": float(r_hk["hkjc_over"]) if r_hk.get("hkjc_over") else None,
+                        "under": float(r_hk["hkjc_under"]) if r_hk.get("hkjc_under") else None,
+                        "match_date": tfx["match_date"],
+                        "updated_hkt": run_ts,
+                    }
+                    matched_pm += 1
+            if matched_pm > 0:
+                ok_pm, pm_msg = save_hkjc_prematch_cache(pm_cache, run_ts)
+                print(f"[HKJC PREMATCH] {pm_msg} (matched={matched_pm}, ok={ok_pm})")
+            else:
+                print(f"[HKJC PREMATCH] {hkjc_msg} (0 matched to upcoming Big Five)")
+        else:
+            print(f"[HKJC PREMATCH] Skipped: {hkjc_msg}")
+    except Exception as e:
+        print(f"[HKJC PREMATCH] Optional fetch skipped: {e}")
     print(f"[QUOTA] Event API calls used this run: {event_calls_used}/{max_event_calls} | Credits remaining: {last_rem}")
     if not ok_snap:
         print(
