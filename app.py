@@ -784,10 +784,19 @@ with tab_slate:
 
             if is_live_match:
                 staking = {"is_play": False, "confidence_tier": "Live In-Play", "kelly_pct": 0.0, "flat_stake": 0.0, "conf_stake": 0.0}
-                ho_tag = "🔵 In-Play"
-                if live_exp_ft is not None:
-                    ho_wr_cell = f"C={int(run_c)} → Exp {live_exp_ft:.1f}"
                 if best_side is not None and pd.notna(best_prob) and best_prob > 0:
+                    ho_info = evaluate_holdout_play_worth(
+                        bundle,
+                        selected_league,
+                        hkjc_line,
+                        best_side,
+                        best_prob,
+                        offered_odds=best_odds,
+                        vig_margin=0.07,
+                    )
+                    ho_tag = ho_info["tag"]
+                    ho_wr_cell = ho_info["ho_wr_cell"]
+                    ho_sim_roi_cell = ho_info["ho_sim_roi_cell"]
                     live_be = 1.0 / best_prob
                     odds_vs_be_cell = f"{'🟢' if best_odds >= live_be else '🔴'}{live_be:.2f}"
                     side_ch = "b" if best_side == "Over" else "s"
@@ -834,7 +843,17 @@ with tab_slate:
             match_disp = f"{h_team} vs {a_team}" + ("" if (h_ok and a_ok) else " *")
             ko_disp = fx["kickoff_hkt"]
             if ev_id in live_badge_by_ev:
-                ko_disp = f"{ko_disp} ({live_badge_by_ev[ev_id]})"
+                c_part = f" · C={int(run_c)}" if run_c is not None else ""
+                ko_disp = f"{ko_disp} ({live_badge_by_ev[ev_id]}{c_part})"
+            elif is_live_match:
+                c_part = f" · C={int(run_c)}" if run_c is not None else ""
+                ko_disp = f"{ko_disp} (🔵 LIVE{c_part})"
+
+            exp_disp = (
+                f"{pred['mu_total']:.2f} → {live_exp_ft:.1f}"
+                if (is_live_match and live_exp_ft is not None)
+                else f"{pred['mu_total']:.2f}"
+            )
 
             slate_rows.append({
                 "event_id": ev_id,
@@ -847,7 +866,7 @@ with tab_slate:
                 "HKJC vs BE": odds_vs_be_cell,
                 "TG": round(tg, 2),
                 "SUP": round(sup, 2),
-                "Exp Total": round(pred["mu_total"], 2),
+                "Exp Total": exp_disp,
                 "Fair 9.5 (O/U)": f"{f95_o:.2f} / {f95_u:.2f}" if pd.notna(f95_o) and pd.notna(f95_u) else "—",
                 "Fair 10.5 (O/U)": f"{f105_o:.2f} / {f105_u:.2f}" if pd.notna(f105_o) and pd.notna(f105_u) else "—",
                 "Comb Shots/G": round(comb_shots, 1) if pd.notna(comb_shots) else np.nan,
@@ -937,6 +956,8 @@ with tab_slate:
                     "Conf Stake": _num_fmt(0, prefix="$"),
                 },
                 col_styles={
+                    "Kickoff (HKT)": "white-space:nowrap;",
+                    "Exp Total": "white-space:nowrap;",
                     "HO 20% Win%": "white-space:nowrap;",
                     "HO Sim ROI": "white-space:nowrap;",
                     "HKJC vs BE": "white-space:nowrap;",
@@ -951,7 +972,7 @@ with tab_slate:
                 column_config={
                     "TG": st.column_config.NumberColumn("TG", format="%.2f"),
                     "SUP": st.column_config.NumberColumn("SUP", format="%+.2f"),
-                    "Exp Total": st.column_config.NumberColumn("Exp Total", format="%.2f"),
+                    "Exp Total": st.column_config.TextColumn("Exp Total"),
                     "HKJC Line": st.column_config.NumberColumn("HKJC Line", min_value=5.5, max_value=16.5, step=0.5, format="%.1f"),
                     "HKJC Over": st.column_config.NumberColumn("HKJC Over", min_value=1.01, max_value=15.0, step=0.01, format="%.2f"),
                     "HKJC Under": st.column_config.NumberColumn("HKJC Under", min_value=1.01, max_value=15.0, step=0.01, format="%.2f"),
