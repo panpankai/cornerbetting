@@ -358,6 +358,9 @@ def _auto_hydrate_hkjc_odds(team_stats: dict, custom_query: str = "", force: boo
                 "over": None if pd.isna(new_o) else new_o,
                 "under": None if pd.isna(new_u) else new_u,
                 "match_date": target_fx["match_date"],
+                "home_team": target_fx["home_team"],
+                "away_team": target_fx["away_team"],
+                "league": lg,
                 "updated_hkt": now_str,
             }
             if (
@@ -379,13 +382,31 @@ def _auto_hydrate_hkjc_odds(team_stats: dict, custom_query: str = "", force: boo
             }
             cnt += 1
 
-        # Restore frozen pre-match HKJC odds from Supabase for any already-live match after page reload
+        # Restore frozen pre-match HKJC odds from Supabase for any already-live match (or reloaded session)
         for fx in loaded_fx:
             ev_id = fx["event_id"]
-            if ev_id in st.session_state["hkjc_inputs"]:
+            cur_in = st.session_state["hkjc_inputs"].get(ev_id)
+            if cur_in and (
+                cur_in.get("manual")
+                or (pd.notna(cur_in.get("over")) or pd.notna(cur_in.get("under")))
+            ):
                 continue
             mk = make_match_key(lg, fx["match_date"], fx["home_team"], fx["away_team"])
             pm_saved = prematch_cache.get(mk)
+            if not isinstance(pm_saved, dict):
+                # Fallback lookup by (home_team, away_team) within ±1 day (covers UTC/HKT date shifts & raw keys)
+                fx_dt = pd.to_datetime(fx["match_date"], errors="coerce")
+                for cand in prematch_cache.values():
+                    if not isinstance(cand, dict) or cand.get("line") is None:
+                        continue
+                    ch, _ = normalize_team_name(str(cand.get("home_team", "")), known_lg_teams)
+                    ca, _ = normalize_team_name(str(cand.get("away_team", "")), known_lg_teams)
+                    if ch != fx["home_team"] or ca != fx["away_team"]:
+                        continue
+                    cdt = pd.to_datetime(cand.get("match_date"), errors="coerce")
+                    if pd.notna(fx_dt) and pd.notna(cdt) and abs((fx_dt - cdt).days) <= 1:
+                        pm_saved = cand
+                        break
             if isinstance(pm_saved, dict) and pm_saved.get("line") is not None:
                 st.session_state["hkjc_inputs"][ev_id] = {
                     "line": float(pm_saved["line"]),
@@ -985,14 +1006,37 @@ with tab_slate:
             with b1:
                 if st.button("Apply HKJC Odds & Recalculate EV", type="primary", width="stretch"):
                     ed_reset = edited_slate.reset_index(drop=True)
+                    fx_by_id = {f["event_id"]: f for f in fixtures}
+                    pm_cache = load_hkjc_prematch_cache() if db_ok else {}
+                    pm_dirty = False
+                    now_str = now_hkt().strftime("%Y-%m-%d %H:%M HKT")
                     for ev_id, (_, ed_row) in zip(event_ids, ed_reset.iterrows()):
                         has_manual_odds = pd.notna(ed_row["HKJC Over"]) or pd.notna(ed_row["HKJC Under"])
+                        ln_v = float(ed_row["HKJC Line"]) if pd.notna(ed_row["HKJC Line"]) else 9.5
+                        ov_v = float(ed_row["HKJC Over"]) if pd.notna(ed_row["HKJC Over"]) else np.nan
+                        un_v = float(ed_row["HKJC Under"]) if pd.notna(ed_row["HKJC Under"]) else np.nan
                         st.session_state["hkjc_inputs"][ev_id] = {
-                            "line": float(ed_row["HKJC Line"]) if pd.notna(ed_row["HKJC Line"]) else 9.5,
-                            "over": float(ed_row["HKJC Over"]) if pd.notna(ed_row["HKJC Over"]) else np.nan,
-                            "under": float(ed_row["HKJC Under"]) if pd.notna(ed_row["HKJC Under"]) else np.nan,
+                            "line": ln_v,
+                            "over": ov_v,
+                            "under": un_v,
                             "manual": bool(has_manual_odds),
                         }
+                        if db_ok and has_manual_odds and ev_id in fx_by_id:
+                            tfx = fx_by_id[ev_id]
+                            mk = make_match_key(selected_league, tfx["match_date"], tfx["home_team"], tfx["away_team"])
+                            pm_cache[mk] = {
+                                "line": ln_v,
+                                "over": None if pd.isna(ov_v) else ov_v,
+                                "under": None if pd.isna(un_v) else un_v,
+                                "match_date": tfx["match_date"],
+                                "home_team": tfx["home_team"],
+                                "away_team": tfx["away_team"],
+                                "league": selected_league,
+                                "updated_hkt": now_str,
+                            }
+                            pm_dirty = True
+                    if pm_dirty:
+                        save_hkjc_prematch_cache(pm_cache, now_str)
                     st.rerun()
         else:
             b2, b3 = st.columns([2.2, 1.4])

@@ -1,0 +1,41 @@
+name: HKJC Pre-Match Odds Snapshot (0 Credits)
+
+on:
+  schedule:
+    # Runs every 2 hours (at :10) to freeze pre-match HKJC CHL odds in Supabase before kickoff.
+    # Uses 0 Odds API credits (HKJC public GraphQL only).
+    - cron: "10 */2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hkjc-prematch-snapshot
+  cancel-in-progress: true
+
+jobs:
+  snapshot-hkjc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Capture pre-match HKJC CHL odds
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+        run: python snapshot_hkjc_prematch.py
