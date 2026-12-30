@@ -662,7 +662,8 @@ with tab_slate:
 
             ho_tag = "—"
             ho_wr_cell = "—"
-            ho_roi_cell = "—"
+            ho_sim_roi_cell = "—"
+            odds_vs_be_cell = "—"
             ho_info = None
 
             if best_side is not None:
@@ -677,7 +678,8 @@ with tab_slate:
                 )
                 ho_tag = ho_info["tag"]
                 ho_wr_cell = ho_info["ho_wr_cell"]
-                ho_roi_cell = ho_info["ho_roi_cell"]
+                ho_sim_roi_cell = ho_info["ho_sim_roi_cell"]
+                odds_vs_be_cell = ho_info["odds_vs_be_cell"]
 
                 staking = calculate_staking(
                     best_prob, best_odds, best_ev, push_prob=p_push,
@@ -706,7 +708,6 @@ with tab_slate:
                 "event_id": ev_id,
                 "Kickoff (HKT)": fx["kickoff_hkt"],
                 "Match": match_disp,
-                "Odds Src": fx["odds_source"],
                 "TG": round(tg, 2),
                 "SUP": round(sup, 2),
                 "Exp Total": round(pred["mu_total"], 2),
@@ -720,8 +721,9 @@ with tab_slate:
                 "Best EV %": round(best_ev, 2) if pd.notna(best_ev) else np.nan,
                 "Signal": signal,
                 "HO Edge Tag": ho_tag,
-                "HO 20% Win% (W/N)": ho_wr_cell,
-                "HO 20% ROI%": ho_roi_cell,
+                "HO 20% Win%": ho_wr_cell,
+                "HO Sim ROI": ho_sim_roi_cell,
+                "HKJC vs BE": odds_vs_be_cell,
                 "Even Stake": staking["flat_stake"],
                 "Conf Stake": staking["conf_stake"],
             })
@@ -735,10 +737,10 @@ with tab_slate:
                     "Model P %": round(best_prob * 100.0, 1),
                     "Best EV %": round(best_ev, 2),
                     "HO Edge Tag": ho_info["tag"],
-                    "HO 20% Win% (W/N)": ho_info["ho_wr_cell"],
-                    "HO 20% ROI%": ho_info["ho_roi_cell"],
+                    "HO 20% Win%": ho_info["ho_wr_cell"],
+                    "HO Sim ROI": ho_info["ho_sim_roi_cell"],
+                    "HKJC vs BE": ho_info["odds_vs_be_cell"],
                     "HO League Raw WR": ho_info["raw_wn"],
-                    "HO BE Odds": ho_info["be_odds"],
                     "Combined 70% WR": ho_info["combined_wn"],
                     "Even Stake": staking["flat_stake"],
                     "Conf Stake": staking["conf_stake"],
@@ -801,6 +803,11 @@ with tab_slate:
                     "Best EV %": _num_fmt(2, suffix="%", signed=True),
                     "Even Stake": _num_fmt(0, prefix="$"),
                     "Conf Stake": _num_fmt(0, prefix="$"),
+                },
+                col_styles={
+                    "HO 20% Win%": "white-space:nowrap;",
+                    "HO Sim ROI": "white-space:nowrap;",
+                    "HKJC vs BE": "white-space:nowrap;",
                 },
             )
         else:
@@ -876,9 +883,13 @@ with tab_slate:
                     "HKJC Odds": _num_fmt(2),
                     "Model P %": _num_fmt(1, suffix="%"),
                     "Best EV %": _num_fmt(2, suffix="%", signed=True),
-                    "HO BE Odds": _num_fmt(2),
                     "Even Stake": _num_fmt(0, prefix="$"),
                     "Conf Stake": _num_fmt(0, prefix="$"),
+                },
+                col_styles={
+                    "HO 20% Win%": "white-space:nowrap;",
+                    "HO Sim ROI": "white-space:nowrap;",
+                    "HKJC vs BE": "white-space:nowrap;",
                 },
                 row_style_fn=_ev_action_row_css,
             )

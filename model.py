@@ -1798,6 +1798,8 @@ def evaluate_holdout_play_worth(
             "tier": "amber",
             "tag": "🟡 No HO Ref",
             "ho_wr_cell": f"{short_code}: N/A",
+            "ho_sim_roi_cell": "—",
+            "odds_vs_be_cell": "—",
             "ho_roi_cell": "—",
             "ho_roi_at_odds": np.nan,
             "ho_sim_roi": np.nan,
@@ -1846,9 +1848,23 @@ def evaluate_holdout_play_worth(
     else:
         tier, tag = "amber", "🟡 Standard"
 
-    basis_lbl = "Lg Raw" if basis == "HO Raw" else basis
-    be_txt = f" | BE {be:.2f}" if pd.notna(be) else ""
-    ho_wr_cell = f"{ref_code}: {pct:.1f}% ({w}/{n} {basis_lbl}{be_txt})" if pd.notna(pct) else f"{ref_code}: {model_wn}"
+    ho_wr_cell = f"{ref_code}: {pct:.1f}% ({w}/{n})" if pd.notna(pct) else f"{ref_code}: {model_wn}"
+    ho_sim_roi_cell = f"Sim {ho_sim_roi:+.1f}%" if pd.notna(ho_sim_roi) else "—"
+
+    if has_odds and pd.notna(be):
+        o_f = float(offered_odds)
+        be_f = float(be)
+        roi_part = f" ({ho_roi_at_odds:+.1f}%)" if pd.notna(ho_roi_at_odds) else ""
+        if o_f - be_f > 0.004:
+            odds_vs_be_cell = f"🟢 ▲ {o_f:.2f} vs {be_f:.2f}{roi_part}"
+        elif o_f - be_f < -0.004:
+            odds_vs_be_cell = f"🔴 ▼ {o_f:.2f} vs {be_f:.2f}{roi_part}"
+        else:
+            odds_vs_be_cell = f"⚪ = {o_f:.2f} vs {be_f:.2f}{roi_part}"
+    elif pd.notna(be):
+        odds_vs_be_cell = f"BE {float(be):.2f}"
+    else:
+        odds_vs_be_cell = "—"
 
     if pd.notna(ho_roi_at_odds) and pd.notna(ho_sim_roi):
         ho_roi_cell = f"{ho_roi_at_odds:+.1f}% @{float(offered_odds):.2f} | Sim {ho_sim_roi:+.1f}%"
@@ -1875,6 +1891,8 @@ def evaluate_holdout_play_worth(
         "tier": tier,
         "tag": tag,
         "ho_wr_cell": ho_wr_cell,
+        "ho_sim_roi_cell": ho_sim_roi_cell,
+        "odds_vs_be_cell": odds_vs_be_cell,
         "ho_roi_cell": ho_roi_cell,
         "ho_roi_at_odds": round(float(ho_roi_at_odds), 1) if pd.notna(ho_roi_at_odds) else np.nan,
         "ho_sim_roi": round(float(ho_sim_roi), 1) if pd.notna(ho_sim_roi) else np.nan,
