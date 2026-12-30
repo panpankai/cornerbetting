@@ -372,7 +372,6 @@ rep_pred = model.predict_fixture(
     league_defaults=league_defaults,
 )
 active_pred_kappa = rep_pred["kappa"]
-enc_kappa_disp = lg_info.get("prod_kappa", 0.0) if use_prod_model else lg_info.get("kappa", 0.0)
 
 st.title(f"Corner Edge — {selected_league}")
 active_window = (
@@ -385,7 +384,7 @@ st.caption(
     f"{selected_league} Quality: **{lg_quality.get('badge', '—')}** "
     f"(r={lg_quality.get('corr', 0.0):.3f}, O9.5 AUC={lg_quality.get('auc95', 0.0):.3f}) | "
     f"Avg {lg_info.get('avg_corners', 0.0):.2f} corners, VMR {lg_info.get('vmr', 0.0):.3f}, "
-    f"Active κ̂ = {active_pred_kappa:.1f} (Enc κ = {enc_kappa_disp:.1f}) | Updated {bundle['updated_at']}"
+    f"Active κ̂ = {active_pred_kappa:.1f} | Updated {bundle['updated_at']}"
 )
 
 tab_slate, tab_ht, tab_ledger, tab_diag = st.tabs([
@@ -2171,25 +2170,50 @@ with tab_ht:
         for fl in build_ht_context_flags(active_rec, pre_sup, pre_mu):
             st.write(f"- {fl}")
 
-        # Neutral Remaining-Time Baseline (uses empirical f_2H, NOT naive 50/50)
+        # Neutral Remaining-Time Baseline (aligned with HKJC Full-Time Match Total Corner lines)
         f_2h_lg, _ = compute_empirical_2h_share(df_ht, league=ht_league, min_rows=50) if not df_ht.empty else (0.55, 0)
         mu_for_base = pre_mu if pre_mu is not None else float(lg_info.get("prod_mu", 9.8))
         kap_for_base = pre_kap if pre_kap is not None else float(lg_info.get("prod_kappa", 55.0))
-        neutral = neutral_remaining_baseline(mu_for_base, kap_for_base, f_2h=f_2h_lg)
-        st.caption(
-            f"**Neutral 2H Baseline (no live adjustment):** λ_2H = **{neutral['lambda_rem']:.2f}** "
-            f"(μ_pre {mu_for_base:.2f} × {f_2h_lg*100:.1f}% 2H share, κ_2H = {neutral['kappa_rem']:.1f})"
+        ht_hc_val = active_rec.get("ht_home_corners")
+        ht_ac_val = active_rec.get("ht_away_corners")
+        c_1h_known = (
+            int(ht_hc_val) + int(ht_ac_val)
+            if (ht_hc_val is not None and ht_ac_val is not None)
+            else None
         )
-        render_copyable_table(
-            neutral["ladder"],
-            formatters={
+        neutral = neutral_remaining_baseline(
+            mu_for_base, kap_for_base, f_2h=f_2h_lg, ht_total_corners=c_1h_known
+        )
+        if neutral["expected_ft_total"] is not None:
+            st.caption(
+                f"**Neutral HT → FT Match Total Baseline (compare directly vs. HKJC Live CHL):** "
+                f"Exp FT Total = **{neutral['expected_ft_total']:.2f}** "
+                f"(1H actual **{c_1h_known}** + λ_2H **{neutral['lambda_rem']:.2f}** from μ_pre {mu_for_base:.2f} × "
+                f"{f_2h_lg*100:.1f}% 2H share, κ_2H = {neutral['kappa_rem']:.1f})"
+            )
+            ht_ladder_fmt = {
+                "FT Match Line": _num_fmt(1),
+                "2H Needed": _num_fmt(1),
+                "P(Over) %": _num_fmt(1, suffix="%"),
+                "Fair Over": _num_fmt(2),
+                "P(Under) %": _num_fmt(1, suffix="%"),
+                "Fair Under": _num_fmt(2),
+            }
+            default_hk_line = float(np.clip(math.floor(neutral["expected_ft_total"]) + 0.5, 3.5, 20.5))
+        else:
+            st.caption(
+                f"**Neutral 2H Baseline (no live adjustment):** λ_2H = **{neutral['lambda_rem']:.2f}** "
+                f"(μ_pre {mu_for_base:.2f} × {f_2h_lg*100:.1f}% 2H share, κ_2H = {neutral['kappa_rem']:.1f})"
+            )
+            ht_ladder_fmt = {
                 "Line": _num_fmt(1),
                 "P(Over) %": _num_fmt(1, suffix="%"),
                 "Fair Over": _num_fmt(2),
                 "P(Under) %": _num_fmt(1, suffix="%"),
                 "Fair Under": _num_fmt(2),
-            },
-        )
+            }
+            default_hk_line = 9.5
+        render_copyable_table(neutral["ladder"], formatters=ht_ladder_fmt)
 
         st.markdown("#### Log Real Live HKJC Odds (Manual Snapshot)")
         k1, k2, k3, k4, k5 = st.columns(5)
@@ -2198,7 +2222,7 @@ with tab_ht:
         with k2:
             snap_min = st.number_input("Minute", 0, 105, 45, 1, key="ht_snap_min")
         with k3:
-            hk_line = st.number_input("Match Corner Line", 3.5, 20.5, 9.5, 0.5, key="ht_hk_line")
+            hk_line = st.number_input("Match Corner Line", 3.5, 20.5, default_hk_line, 0.5, key="ht_hk_line")
         with k4:
             hk_over = st.number_input("HKJC Over", 1.01, 15.0, 1.85, 0.01, key="ht_hk_over")
         with k5:

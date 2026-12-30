@@ -551,19 +551,31 @@ class PolyUNegBinCornerModel:
         return lam, kap, vmr
 
     @staticmethod
-    def prob_ou(lam: float, kap: float, corner_line: float) -> tuple[float, float, float]:
-        """Return (p_over, p_under, p_push) for any half or whole line."""
+    def _single_leg_ou(lam: float, kap: float, leg_line: float) -> tuple[float, float, float]:
         p_scipy = kap / (lam + kap)
-        if abs(float(corner_line) - round(float(corner_line))) < 1e-6:
-            c = int(round(float(corner_line)))
+        if abs(leg_line - round(leg_line)) < 1e-6:
+            c = int(round(leg_line))
             p_under = float(nbinom.cdf(c - 1, kap, p_scipy)) if c > 0 else 0.0
             p_push = float(nbinom.pmf(c, kap, p_scipy))
             p_over = max(0.0, float(1.0 - p_under - p_push))
             return p_over, p_under, p_push
-        c_floor = int(np.floor(float(corner_line)))
+        c_floor = int(np.floor(leg_line))
         p_under = float(nbinom.cdf(c_floor, kap, p_scipy))
         p_over = max(0.0, float(1.0 - p_under))
         return p_over, p_under, 0.0
+
+    @classmethod
+    def prob_ou(cls, lam: float, kap: float, corner_line: float) -> tuple[float, float, float]:
+        """Return effective (p_over, p_under, p_push) for half, whole, or quarter (.25/.75) lines."""
+        ln = float(corner_line)
+        q = int(round(ln * 4.0))
+        if abs(ln * 4.0 - q) < 1e-4 and (q % 2 != 0):
+            c1 = (q - 1) / 4.0
+            c2 = (q + 1) / 4.0
+            po1, pu1, pp1 = cls._single_leg_ou(lam, kap, c1)
+            po2, pu2, pp2 = cls._single_leg_ou(lam, kap, c2)
+            return 0.5 * (po1 + po2), 0.5 * (pu1 + pu2), 0.5 * (pp1 + pp2)
+        return cls._single_leg_ou(lam, kap, ln)
 
     @classmethod
     def fair_odds_for_line(cls, lam: float, kap: float, corner_line: float):
@@ -681,7 +693,8 @@ def calculate_staking(
     is_play = (ev_pct >= min_ev_threshold) and (ev_pct > 0.0) and (decimal_odds > 1.0)
     b = max(decimal_odds - 1.0, 1e-6)
     p_loss = max(0.0, 1.0 - model_prob - push_prob)
-    full_kelly = max(0.0, (model_prob * b - p_loss) / b) if is_play else 0.0
+    non_push = max(1.0 - push_prob, 1e-6)
+    full_kelly = max(0.0, (model_prob * b - p_loss) / (b * non_push)) if is_play else 0.0
     q_kelly_pct = min(full_kelly * 0.25, 0.05)
 
     if not is_play:
@@ -725,31 +738,37 @@ def grade_bet_outcome(
     flat_stake: float,
     conf_stake: float,
 ) -> dict:
-    """Grade Win / Loss / Push and compute both Even and Confidence P/L."""
-    if bet_side == "Over":
-        if actual_total_corners > line:
-            status = "Win"
-        elif actual_total_corners < line:
-            status = "Loss"
-        else:
-            status = "Push"
+    """Grade Win / Loss / Push (including half-win / half-loss on .25/.75 split lines) and compute P/L."""
+    ln = float(line)
+    q = int(round(ln * 4.0))
+    if abs(ln * 4.0 - q) < 1e-4 and (q % 2 != 0):
+        legs = ((q - 1) / 4.0, (q + 1) / 4.0)
     else:
-        if actual_total_corners < line:
-            status = "Win"
-        elif actual_total_corners > line:
-            status = "Loss"
-        else:
-            status = "Push"
+        legs = (ln,)
 
-    if status == "Win":
-        flat_pnl = round(flat_stake * (odds - 1.0), 2) if flat_stake else 0.0
-        conf_pnl = round(conf_stake * (odds - 1.0), 2) if conf_stake else 0.0
-    elif status == "Loss":
-        flat_pnl = round(-flat_stake, 2) if flat_stake else 0.0
-        conf_pnl = round(-conf_stake, 2) if conf_stake else 0.0
+    def _leg_pnl_mult(leg_ln: float) -> float:
+        if bet_side == "Over":
+            if actual_total_corners > leg_ln:
+                return float(odds) - 1.0
+            if actual_total_corners < leg_ln:
+                return -1.0
+            return 0.0
+        if actual_total_corners < leg_ln:
+            return float(odds) - 1.0
+        if actual_total_corners > leg_ln:
+            return -1.0
+        return 0.0
+
+    net_mult = sum(_leg_pnl_mult(c) for c in legs) / float(len(legs))
+    if net_mult > 1e-9:
+        status = "Win"
+    elif net_mult < -1e-9:
+        status = "Loss"
     else:
-        flat_pnl = 0.0
-        conf_pnl = 0.0
+        status = "Push"
+
+    flat_pnl = round(flat_stake * net_mult, 2) if (flat_stake and status != "Push") else 0.0
+    conf_pnl = round(conf_stake * net_mult, 2) if (conf_stake and status != "Push") else 0.0
 
     return {"status": status, "flat_pnl": flat_pnl, "conf_pnl": conf_pnl}
 
@@ -859,7 +878,9 @@ def fetch_latest_results_fresh(league_name: str, seasons=("2627", "2526")) -> pd
             continue
     if not dfs:
         return pd.DataFrame()
-    return pd.concat(dfs, ignore_index=True).sort_values("Date").reset_index(drop=True)
+    return pd.concat(dfs, ignore_index=True).sort_values(
+        ["Date", "HomeTeam", "AwayTeam"], kind="mergesort"
+    ).reset_index(drop=True)
 
 
 def _compute_causal_league_venue_baselines(
@@ -955,7 +976,9 @@ def add_rolling_team_features(
     Leak-free EB-shrunk EWMA venue corner & shot features expressed relative to
     time-matched 120d-HL strictly prior league-venue baselines.
     """
-    work = df.sort_values("Date", kind="mergesort").reset_index(drop=True).copy()
+    work = df.sort_values(
+        ["Date", "league", "HomeTeam", "AwayTeam"], kind="mergesort"
+    ).reset_index(drop=True).copy()
     work["match_idx"] = np.arange(len(work))
 
     home_app = work[["match_idx", "Date", "league", "HomeTeam", "HC", "AC", "HS", "AS", "HST", "HTHG", "HTAG", "FTHG"]].rename(
@@ -1159,7 +1182,9 @@ def add_rolling_team_features(
         team_stats[lg] = lg_dict
 
     filtered = work[(work["home_prior"] >= min_prior) & (work["away_prior"] >= min_prior)].copy()
-    return filtered.reset_index(drop=True), team_stats, league_defaults
+    filtered = filtered.reset_index(drop=True)
+    filtered["match_idx"] = np.arange(len(filtered))
+    return filtered, team_stats, league_defaults
 
 
 def get_team_venue_stats(team_stats, league_defaults, league, team, side="H"):
@@ -1253,7 +1278,8 @@ def _compute_causal_league_encoding(
     Every match in week W is encoded strictly from prior matches (< week_start Monday 00:00),
     using an exponentially time-decayed rolling 2-season window.
     """
-    work = feat_df.sort_values("Date", kind="mergesort").reset_index(drop=True).copy()
+    sort_cols = ["Date", "match_idx"] if "match_idx" in feat_df.columns else ["Date", "league", "HomeTeam", "AwayTeam"]
+    work = feat_df.sort_values(sort_cols, kind="mergesort").reset_index(drop=True).copy()
     week_starts = work["Date"].dt.normalize() - pd.to_timedelta(work["Date"].dt.weekday, unit="D")
     enc_mean = np.full(len(work), np.nan, dtype=float)
     enc_shape = np.full(len(work), np.nan, dtype=float)
@@ -1595,7 +1621,7 @@ def evaluate_holdout_play_worth(
         w, n, pct, be = ho_rec["hc_w"], ho_rec["hc_n"], ho_rec["hc_pct"], ho_rec["hc_be"]
         basis = "HO P≥55%"
         cb_w, cb_n = (cb_rec["hc_w"], cb_rec["hc_n"]) if cb_rec else (0, 0)
-    elif ho_rec["dir_n"] >= min_n:
+    elif model_prob >= 0.50 and ho_rec["dir_n"] >= min_n:
         w, n, pct, be = ho_rec["dir_w"], ho_rec["dir_n"], ho_rec["dir_pct"], ho_rec["dir_be"]
         basis = "HO Dir"
         cb_w, cb_n = (cb_rec["dir_w"], cb_rec["dir_n"]) if cb_rec else (0, 0)

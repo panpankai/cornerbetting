@@ -260,7 +260,13 @@ def parse_espn_summary_ht_ft(
         if period_num in (1, 2):
             has_period_info = True
         elif minute_val is not None:
-            period_num = 1 if minute_val <= 45 and "+" not in str(clock_disp) else None
+            # Base minute <= 45 includes 1H stoppage time ("45'+2'"); 46..90 includes 2H + 90'+ stoppage
+            if minute_val <= 45:
+                period_num = 1
+                has_period_info = True
+            elif minute_val <= 90:
+                period_num = 2
+                has_period_info = True
 
         play_team_name = str((play.get("team") or {}).get("displayName", "")).strip()
         side = _resolve_team_side(play_team_name, home_disp, away_disp, txt)
@@ -352,14 +358,19 @@ def parse_espn_summary_ht_ft(
     out_ht_ac = ht_ac if use_ht_vals else None
 
     if match_period == "STATUS_HALFTIME" and ft_h_corners is not None and ft_a_corners is not None:
-        # At Half-Time, boxscore totals ARE the official 1H totals
+        # At Half-Time, boxscore totals ARE the official 1H totals (preserve 0 values cleanly)
         out_ht_hc = ft_h_corners
         out_ht_ac = ft_a_corners
-        ht_sh_h, ht_sh_a = ft_shots_h or ht_sh_h, ft_shots_a or ht_sh_a
-        ht_sot_h, ht_sot_a = ft_sot_h or ht_sot_h, ft_sot_a or ht_sot_a
-        ht_blk_h, ht_blk_a = ft_blocked_h or ht_blk_h, ft_blocked_a or ht_blocked_a
-        ht_sav_h, ht_sav_a = ft_saves_h or ht_sav_h, ft_saves_a or ht_sav_a
-        ht_red_h, ht_red_a = ft_red_h or ht_red_h, ft_red_a or ht_red_a
+        ht_sh_h = ft_shots_h if ft_shots_h is not None else ht_sh_h
+        ht_sh_a = ft_shots_a if ft_shots_a is not None else ht_sh_a
+        ht_sot_h = ft_sot_h if ft_sot_h is not None else ht_sot_h
+        ht_sot_a = ft_sot_a if ft_sot_a is not None else ht_sot_a
+        ht_blk_h = ft_blocked_h if ft_blocked_h is not None else ht_blk_h
+        ht_blk_a = ft_blocked_a if ft_blocked_a is not None else ht_blk_a
+        ht_sav_h = ft_saves_h if ft_saves_h is not None else ht_sav_h
+        ht_sav_a = ft_saves_a if ft_saves_a is not None else ht_sav_a
+        ht_red_h = ft_red_h if ft_red_h is not None else ht_red_h
+        ht_red_a = ft_red_a if ft_red_a is not None else ht_red_a
         if ht_h_goals is None:
             ht_h_goals = ft_h_goals
         if ht_a_goals is None:
@@ -597,16 +608,35 @@ def compute_empirical_2h_share(df_ht: pd.DataFrame, league: str | None = None, m
     return float(np.clip(share, 0.45, 0.65)), int(valid.sum())
 
 
-def neutral_remaining_baseline(pre_match_mu: float, pre_match_kappa: float, f_2h: float = DEFAULT_EMPIRICAL_2H_SHARE) -> dict:
+def neutral_remaining_baseline(
+    pre_match_mu: float,
+    pre_match_kappa: float,
+    f_2h: float = DEFAULT_EMPIRICAL_2H_SHARE,
+    ht_total_corners: int | None = None,
+) -> dict:
     """
-    Neutral Half-Time -> 2nd-Half remaining-time baseline using empirical 2H corner share
+    Neutral Half-Time -> Full-Time / 2nd-Half remaining-time baseline using empirical 2H corner share
     (NOT naive 50/50) fed through the existing Negative Binomial distribution.
+    When `ht_total_corners` is known, adds `FT Match Line` (= C_1H + 2H_line) to match HKJC's live CHL board.
     """
     lam_rem = max(0.5, float(pre_match_mu) * float(f_2h))
     # Remaining-count dispersion scales roughly proportionally with fraction remaining
     kap_rem = max(8.0, float(pre_match_kappa) * float(f_2h))
-    ladder = PolyUNegBinCornerModel.fair_odds_ladder(lam_rem, kap_rem, lines=(3.5, 4.5, 5.5, 6.5, 7.5))
-    return {"lambda_rem": round(lam_rem, 2), "kappa_rem": round(kap_rem, 1), "ladder": ladder}
+    base_2h = max(1.5, math.floor(lam_rem) - 1.5)
+    lines_2h = tuple(base_2h + k for k in range(5))
+    ladder = PolyUNegBinCornerModel.fair_odds_ladder(lam_rem, kap_rem, lines=lines_2h)
+    exp_ft = None
+    if ht_total_corners is not None:
+        c_1h = max(0, int(ht_total_corners))
+        exp_ft = round(c_1h + lam_rem, 2)
+        ladder = ladder.rename(columns={"Line": "2H Needed"})
+        ladder.insert(0, "FT Match Line", [c_1h + ln for ln in lines_2h])
+    return {
+        "lambda_rem": round(lam_rem, 2),
+        "kappa_rem": round(kap_rem, 1),
+        "expected_ft_total": exp_ft,
+        "ladder": ladder,
+    }
 
 
 def build_ht_context_flags(rec: dict, pre_sup: float | None, pre_mu: float | None) -> list[str]:
