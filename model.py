@@ -2761,9 +2761,17 @@ def _parse_hkjc_matches(matches: list[dict], known_teams=None) -> list[dict]:
                         except (TypeError, ValueError):
                             pass
                 if "H" in odds_map or "L" in odds_map:
+                    rr = m.get("runningResult") or {}
+                    st_up = str(m.get("status", "")).upper()
                     parsed.append({
                         "match_id": m.get("id"),
                         "match_status": m.get("status"),
+                        "is_inplay": st_up != "PREEVENT",
+                        "running_corners": _to_opt_int(rr.get("corner")),
+                        "running_home_corners": _to_opt_int(rr.get("homeCorner")),
+                        "running_away_corners": _to_opt_int(rr.get("awayCorner")),
+                        "running_home_score": _to_opt_int(rr.get("homeScore")),
+                        "running_away_score": _to_opt_int(rr.get("awayScore")),
                         "tourn_code": tourn_code,
                         "tournament": tourn,
                         "kickoff_time": m.get("kickOffTime"),
@@ -2787,7 +2795,7 @@ def fetch_hkjc_corners_beta(
     known_teams=None,
     custom_query: str | None = None,
     batch_size: int = 20,
-    preevent_only: bool = True,
+    preevent_only: bool = False,
 ) -> tuple[list[dict], str]:
     """
     2-step HKJC Corner Hi/Lo (CHL) fetcher via info.cld.hkjc.com/graphql/base/:
@@ -2835,11 +2843,19 @@ def fetch_hkjc_corners_beta(
 
         all_listed = root_a.get("matches") or []
         chl_ids = []
+        finished_statuses = {"COMPLETED", "FULLTIME", "CLOSED", "CANCELLED", "CANCELED", "POSTPONED", "VOID", "ABANDONED"}
         for m in all_listed:
-            if preevent_only and str(m.get("status", "")).upper() != "PREEVENT":
+            st_up = str(m.get("status", "")).upper()
+            if st_up in finished_statuses:
+                continue
+            if preevent_only and st_up != "PREEVENT":
                 continue
             pi = m.get("poolInfo") or {}
-            pools = set((pi.get("definedPools") or []) + (pi.get("sellingPools") or []))
+            pools = set(
+                (pi.get("definedPools") or [])
+                + (pi.get("sellingPools") or [])
+                + (pi.get("inplayPools") or [])
+            )
             if "CHL" in pools and m.get("id"):
                 chl_ids.append(str(m["id"]))
 

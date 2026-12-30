@@ -284,10 +284,10 @@ def _hydrate_from_daily_snapshot(force: bool = False) -> tuple[bool, str]:
     return True, f"Loaded daily cache from {scanned_at} ({total_loaded} upcoming fixtures, 0 API credits)."
 
 
-@st.cache_data(ttl=300, show_spinner=False)
+@st.cache_data(ttl=90, show_spinner=False)
 def _fetch_hkjc_chl_cached(custom_query: str = "") -> tuple[list[dict], str]:
-    """Cached 5-min HKJC Corner Hi/Lo (CHL) GraphQL pull (0 API credits)."""
-    return fetch_hkjc_corners_beta(known_teams=None, custom_query=custom_query or None)
+    """Cached 90s HKJC Corner Hi/Lo (CHL) GraphQL pull including live in-play lines (0 API credits)."""
+    return fetch_hkjc_corners_beta(known_teams=None, custom_query=custom_query or None, preevent_only=False)
 
 
 def _auto_hydrate_hkjc_odds(team_stats: dict, custom_query: str = "", force: bool = False) -> None:
@@ -340,6 +340,9 @@ def _auto_hydrate_hkjc_odds(team_stats: dict, custom_query: str = "", force: boo
                 "line": float(row["hkjc_line"]),
                 "over": float(row["hkjc_over"]) if row.get("hkjc_over") else np.nan,
                 "under": float(row["hkjc_under"]) if row.get("hkjc_under") else np.nan,
+                "is_inplay": bool(row.get("is_inplay", False)),
+                "match_status": row.get("match_status"),
+                "running_corners": row.get("running_corners"),
                 "manual": False,
             }
             cnt += 1
@@ -644,6 +647,7 @@ with tab_slate:
 
     fixtures = []
     live_badge_by_ev: dict[str, str] = {}
+    live_elapsed_by_ev: dict[str, float] = {}
     for fx, hrs_diff in parsed_fx_meta:
         if hrs_diff is None:
             fixtures.append(fx)
@@ -664,12 +668,21 @@ with tab_slate:
                 if espn_hit["completed"]:
                     continue  # Match is confirmed finished on ESPN
                 sd = espn_hit["short_detail"]
-                badge = f"🟡 {sd or 'Pre'}" if espn_hit["state"] == "pre" else f"🔴 {sd or 'LIVE'}"
+                badge = f"⚪ {sd or 'Pre'}" if espn_hit["state"] == "pre" else f"🔵 {sd or 'LIVE'}"
                 live_badge_by_ev[fx["event_id"]] = badge
+                sd_up = sd.upper()
+                if espn_hit["state"] == "pre":
+                    live_elapsed_by_ev[fx["event_id"]] = 0.0
+                elif "HT" in sd_up or "HALF" in sd_up:
+                    live_elapsed_by_ev[fx["event_id"]] = 45.0
+                else:
+                    m_min = re.search(r"(\d+)", sd)
+                    live_elapsed_by_ev[fx["event_id"]] = float(m_min.group(1)) if m_min else max(1.0, min(88.0, -hrs_diff * 60.0))
                 fixtures.append(fx)
             elif hrs_diff >= -2.1:
                 # Fallback if ESPN scoreboard didn't match: keep visible for ~126 min post-kickoff
-                live_badge_by_ev[fx["event_id"]] = "🔴 LIVE"
+                live_badge_by_ev[fx["event_id"]] = "🔵 LIVE"
+                live_elapsed_by_ev[fx["event_id"]] = max(1.0, min(88.0, -hrs_diff * 60.0))
                 fixtures.append(fx)
 
     if not fixtures and st.session_state["hkjc_last_preview"]:
@@ -729,7 +742,30 @@ with tab_slate:
             has_o = pd.notna(hkjc_over) and float(hkjc_over) > 1.0
             has_u = pd.notna(hkjc_under) and float(hkjc_under) > 1.0
 
-            p_o, p_u, p_push = model.prob_ou(pred["mu_total"], pred["kappa"], hkjc_line)
+            is_live_match = (ev_id in live_badge_by_ev) or bool(saved.get("is_inplay", False))
+            run_c = saved.get("running_corners")
+
+            if is_live_match and run_c is not None:
+                # Live Neutral Remaining-Time projection (45% 1H / 55% 2H split) so live HKJC lines are priced honestly
+                t_el = float(live_elapsed_by_ev.get(ev_id, 25.0))
+                if t_el <= 0.0:
+                    f_rem = 1.0
+                elif t_el <= 45.0:
+                    f_rem = max(0.55, 1.0 - 0.45 * (t_el / 45.0))
+                else:
+                    f_rem = 0.55 * max(0.04, (90.0 - min(t_el, 88.0)) / 45.0)
+                lam_rem = max(0.25, pred["mu_total"] * f_rem)
+                kap_rem = max(4.0, pred["kappa"] * f_rem)
+                rem_ln = float(hkjc_line) - float(run_c)
+                if rem_ln <= 0.0:
+                    p_o, p_u, p_push = 1.0, 0.0, 0.0
+                else:
+                    p_o, p_u, p_push = model.prob_ou(lam_rem, kap_rem, rem_ln)
+                live_exp_ft = float(run_c) + lam_rem
+            else:
+                p_o, p_u, p_push = model.prob_ou(pred["mu_total"], pred["kappa"], hkjc_line)
+                live_exp_ft = None
+
             ev_o = calculate_ev(p_o, float(hkjc_over), p_push) if has_o else np.nan
             ev_u = calculate_ev(p_u, float(hkjc_under), p_push) if has_u else np.nan
 
@@ -746,7 +782,20 @@ with tab_slate:
             odds_vs_be_cell = "—"
             ho_info = None
 
-            if best_side is not None:
+            if is_live_match:
+                staking = {"is_play": False, "confidence_tier": "Live In-Play", "kelly_pct": 0.0, "flat_stake": 0.0, "conf_stake": 0.0}
+                ho_tag = "🔵 In-Play"
+                if live_exp_ft is not None:
+                    ho_wr_cell = f"C={int(run_c)} → Exp {live_exp_ft:.1f}"
+                if best_side is not None and pd.notna(best_prob) and best_prob > 0:
+                    live_be = 1.0 / best_prob
+                    odds_vs_be_cell = f"{'🟢' if best_odds >= live_be else '🔴'}{live_be:.2f}"
+                    side_ch = "b" if best_side == "Over" else "s"
+                    ln_lbl = f"{hkjc_line:.1f}".rstrip("0").rstrip(".") + side_ch
+                    signal = f"🔵 Live {ln_lbl} ({best_ev:+.1f}%)" if pd.notna(best_ev) else f"🔵 Live {ln_lbl}"
+                else:
+                    signal = "🔵 In-Play (No HKJC)"
+            elif best_side is not None:
                 ho_info = evaluate_holdout_play_worth(
                     bundle,
                     selected_league,
