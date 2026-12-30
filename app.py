@@ -1317,6 +1317,19 @@ def _render_ledger_section(df_sub: pd.DataFrame, key_prefix: str, empty_msg: str
         st.info(empty_msg)
         return
 
+    avail_leagues = sorted(df_sub["league"].dropna().astype(str).unique().tolist())
+    if len(avail_leagues) > 1:
+        sel_leagues = st.multiselect(
+            "Filter Leagues (updates P/L, ROI, charts & ledger below)",
+            avail_leagues,
+            default=avail_leagues,
+            key=f"ledger_lg_filter_{key_prefix}",
+        )
+        df_sub = df_sub[df_sub["league"].astype(str).isin(sel_leagues)].copy()
+        if df_sub.empty:
+            st.info("Select at least one league above to view results.")
+            return
+
     settled = df_sub[df_sub["status"].isin(["Win", "Loss", "Push"])].copy()
     pending_cnt = int((df_sub["status"] == "Pending").sum())
 
