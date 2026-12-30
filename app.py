@@ -388,12 +388,11 @@ st.caption(
     f"Active κ̂ = {active_pred_kappa:.1f} (Enc κ = {enc_kappa_disp:.1f}) | Updated {bundle['updated_at']}"
 )
 
-tab_slate, tab_calc, tab_ledger, tab_diag, tab_ht = st.tabs([
+tab_slate, tab_ht, tab_ledger, tab_diag = st.tabs([
     "Upcoming Slate (+EV Scanner)",
-    "Quick Match Calculator",
+    "Live HT Tracker (Phase 2)",
     "Bet Ledger, Auto-Settle & Drivers",
     "Model Validation",
-    "Live HT Tracker (Phase 2)",
 ])
 
 
@@ -1071,212 +1070,209 @@ with tab_slate:
                 render_copyable_table(pd.DataFrame(rep["rows"]))
 
 
-# ============================================================
-# TAB 2: QUICK MATCH CALCULATOR & FAIR ODDS LADDER
-# ============================================================
+    st.markdown("---")
+    with st.expander("🧮 Manual Match / What-If Calculator (Lineup, Weather, Off-Slate & Alt Lines)", expanded=False):
+        st.caption("Tweak rolling team form for injuries/lineups, test custom TG/SUP odds, or log an off-slate match without spending API credits.")
+        teams = sorted(team_stats.get(selected_league, {}).keys())
 
-with tab_calc:
-    st.subheader("Single Match Corner Model & Dual-Stake Bet Logger")
-    teams = sorted(team_stats.get(selected_league, {}).keys())
-
-    if len(teams) < 2:
-        st.warning("Not enough teams loaded for this league.")
-    else:
-        col1, col2 = st.columns(2)
-        with col1:
-            home_team = st.selectbox("Home Team", teams, index=0, key=f"calc_h_{selected_league}")
-        with col2:
-            away_team = st.selectbox("Away Team", teams, index=1, key=f"calc_a_{selected_league}")
-
-        if home_team == away_team:
-            st.warning("Please choose two different teams.")
+        if len(teams) < 2:
+            st.warning("Not enough teams loaded for this league.")
         else:
-            dh_for, dh_ag, _, _ = get_team_venue_stats(team_stats, league_defaults, selected_league, home_team, side="H")
-            da_for, da_ag, _, _ = get_team_venue_stats(team_stats, league_defaults, selected_league, away_team, side="A")
+            col1, col2 = st.columns(2)
+            with col1:
+                home_team = st.selectbox("Home Team", teams, index=0, key=f"calc_h_{selected_league}")
+            with col2:
+                away_team = st.selectbox("Away Team", teams, index=1, key=f"calc_a_{selected_league}")
 
-            st.markdown("**Venue-Shrunk Rolling Corner Form (Editable for Lineups/Injuries)**")
-            v1, v2, v3, v4 = st.columns(4)
-            with v1:
-                h_for = st.number_input(f"{home_team} Won (H)", 1.0, 12.0, float(dh_for), 0.1, key=f"hf_{selected_league}_{home_team}")
-            with v2:
-                h_ag = st.number_input(f"{home_team} Conc (H)", 1.0, 12.0, float(dh_ag), 0.1, key=f"ha_{selected_league}_{home_team}")
-            with v3:
-                a_for = st.number_input(f"{away_team} Won (A)", 1.0, 12.0, float(da_for), 0.1, key=f"af_{selected_league}_{away_team}")
-            with v4:
-                a_ag = st.number_input(f"{away_team} Conc (A)", 1.0, 12.0, float(da_ag), 0.1, key=f"aa_{selected_league}_{away_team}")
+            if home_team == away_team:
+                st.warning("Please choose two different teams.")
+            else:
+                dh_for, dh_ag, _, _ = get_team_venue_stats(team_stats, league_defaults, selected_league, home_team, side="H")
+                da_for, da_ag, _, _ = get_team_venue_stats(team_stats, league_defaults, selected_league, away_team, side="A")
 
-            st.markdown("**Pre-Match 1X2 & Goals Odds**")
-            o1, o2, o3, o4, o5, o6 = st.columns(6)
-            with o1:
-                odds_h = st.number_input("Home Odds", 1.05, 30.0, 2.00, 0.01)
-            with o2:
-                odds_d = st.number_input("Draw Odds", 1.50, 20.0, 3.50, 0.01)
-            with o3:
-                odds_a = st.number_input("Away Odds", 1.05, 30.0, 3.40, 0.01)
-            with o4:
-                g_line = st.number_input("Goal Line", 1.5, 4.5, 2.5, 0.25)
-            with o5:
-                odds_o25 = st.number_input("Goals Over", 1.05, 6.0, 1.80, 0.01)
-            with o6:
-                odds_u25 = st.number_input("Goals Under", 1.05, 6.0, 1.95, 0.01)
+                st.markdown("**Venue-Shrunk Rolling Corner Form (Editable for Lineups/Injuries)**")
+                v1, v2, v3, v4 = st.columns(4)
+                with v1:
+                    h_for = st.number_input(f"{home_team} Won (H)", 1.0, 12.0, float(dh_for), 0.1, key=f"hf_{selected_league}_{home_team}")
+                with v2:
+                    h_ag = st.number_input(f"{home_team} Conc (H)", 1.0, 12.0, float(dh_ag), 0.1, key=f"ha_{selected_league}_{home_team}")
+                with v3:
+                    a_for = st.number_input(f"{away_team} Won (A)", 1.0, 12.0, float(da_for), 0.1, key=f"af_{selected_league}_{away_team}")
+                with v4:
+                    a_ag = st.number_input(f"{away_team} Conc (A)", 1.0, 12.0, float(da_ag), 0.1, key=f"aa_{selected_league}_{away_team}")
 
-            tg_val, sup_val = extract_tg_sup([odds_h, odds_d, odds_a], [odds_o25, odds_u25], goal_line=g_line)
-            hs_for, hs_ag = get_team_venue_shots(team_stats, league_defaults, selected_league, home_team, side="H")
-            as_for, as_ag = get_team_venue_shots(team_stats, league_defaults, selected_league, away_team, side="A")
-            pred = model.predict_fixture(
-                encoder, selected_league, tg_val, sup_val, h_for, h_ag, a_for, a_ag,
-                home_shots_for=hs_for, home_shots_ag=hs_ag,
-                away_shots_for=as_for, away_shots_ag=as_ag,
-                league_defaults=league_defaults,
-            )
+                st.markdown("**Pre-Match 1X2 & Goals Odds**")
+                o1, o2, o3, o4, o5, o6 = st.columns(6)
+                with o1:
+                    odds_h = st.number_input("Home Odds", 1.05, 30.0, 2.00, 0.01)
+                with o2:
+                    odds_d = st.number_input("Draw Odds", 1.50, 20.0, 3.50, 0.01)
+                with o3:
+                    odds_a = st.number_input("Away Odds", 1.05, 30.0, 3.40, 0.01)
+                with o4:
+                    g_line = st.number_input("Goal Line", 1.5, 4.5, 2.5, 0.25)
+                with o5:
+                    odds_o25 = st.number_input("Goals Over", 1.05, 6.0, 1.80, 0.01)
+                with o6:
+                    odds_u25 = st.number_input("Goals Under", 1.05, 6.0, 1.95, 0.01)
 
-            m1, m2, m3, m4, m5 = st.columns(5)
-            m1.metric("Exp. Total Corners", f"{pred['mu_total']:.2f}", f"VMR {pred['vmr']:.3f}")
-            m2.metric(f"{home_team} Exp.", f"{pred['mu_home']:.2f}")
-            m3.metric(f"{away_team} Exp.", f"{pred['mu_away']:.2f}")
-            m4.metric("Implied TG / SUP", f"{pred['TG']:.2f} / {pred['SUP']:+.2f}")
-            m5.metric("Shape (κ̂)", f"{pred['kappa']:.1f}")
+                tg_val, sup_val = extract_tg_sup([odds_h, odds_d, odds_a], [odds_o25, odds_u25], goal_line=g_line)
+                hs_for, hs_ag = get_team_venue_shots(team_stats, league_defaults, selected_league, home_team, side="H")
+                as_for, as_ag = get_team_venue_shots(team_stats, league_defaults, selected_league, away_team, side="A")
+                pred = model.predict_fixture(
+                    encoder, selected_league, tg_val, sup_val, h_for, h_ag, a_for, a_ag,
+                    home_shots_for=hs_for, home_shots_ag=hs_ag,
+                    away_shots_for=as_for, away_shots_ag=as_ag,
+                    league_defaults=league_defaults,
+                )
 
-            st.markdown("**Model Fair Odds Ladder (Compare Directly vs. HKJC Board)**")
-            ladder_df = model.fair_odds_ladder(pred["mu_total"], pred["kappa"], lines=(8.5, 9.5, 10.5, 11.5))
-            render_copyable_table(
-                ladder_df,
-                formatters={
-                    "Line": _num_fmt(1),
-                    "P(Over) %": _num_fmt(1, suffix="%"),
-                    "Fair Over": _num_fmt(2),
-                    "P(Under) %": _num_fmt(1, suffix="%"),
-                    "Fair Under": _num_fmt(2),
-                },
-            )
+                m1, m2, m3, m4, m5 = st.columns(5)
+                m1.metric("Exp. Total Corners", f"{pred['mu_total']:.2f}", f"VMR {pred['vmr']:.3f}")
+                m2.metric(f"{home_team} Exp.", f"{pred['mu_home']:.2f}")
+                m3.metric(f"{away_team} Exp.", f"{pred['mu_away']:.2f}")
+                m4.metric("Implied TG / SUP", f"{pred['TG']:.2f} / {pred['SUP']:+.2f}")
+                m5.metric("Shape (κ̂)", f"{pred['kappa']:.1f}")
 
-            hp = team_stats.get(selected_league, {}).get(home_team, {})
-            ap = team_stats.get(selected_league, {}).get(away_team, {})
-            if hp and ap:
-                st.markdown("**Last-10-Match Corner Drivers Profile**")
-                prof_df = pd.DataFrame([
-                    {
-                        "Team": home_team,
-                        "Corners For/G": hp.get("avg_corners_for", "—"),
-                        "Corners Ag/G": hp.get("avg_corners_ag", "—"),
-                        "Shots/G": hp["avg_shots_for"] if pd.notna(hp.get("avg_shots_for")) else "—",
-                        "Blocked+OffT/G": hp["avg_blocked_off_shots"] if pd.notna(hp.get("avg_blocked_off_shots")) else "—",
-                        "HT 0-0 %": f"{hp['ht_0_0_rate']*100:.0f}%" if pd.notna(hp.get("ht_0_0_rate")) else "—",
-                        "Failed to Score %": f"{hp['no_goal_rate']*100:.0f}%" if pd.notna(hp.get("no_goal_rate")) else "—",
-                    },
-                    {
-                        "Team": away_team,
-                        "Corners For/G": ap.get("avg_corners_for", "—"),
-                        "Corners Ag/G": ap.get("avg_corners_ag", "—"),
-                        "Shots/G": ap["avg_shots_for"] if pd.notna(ap.get("avg_shots_for")) else "—",
-                        "Blocked+OffT/G": ap["avg_blocked_off_shots"] if pd.notna(ap.get("avg_blocked_off_shots")) else "—",
-                        "HT 0-0 %": f"{ap['ht_0_0_rate']*100:.0f}%" if pd.notna(ap.get("ht_0_0_rate")) else "—",
-                        "Failed to Score %": f"{ap['no_goal_rate']*100:.0f}%" if pd.notna(ap.get("no_goal_rate")) else "—",
-                    },
-                ])
+                st.markdown("**Model Fair Odds Ladder (Compare Directly vs. HKJC Board)**")
+                ladder_df = model.fair_odds_ladder(pred["mu_total"], pred["kappa"], lines=(8.5, 9.5, 10.5, 11.5))
                 render_copyable_table(
-                    prof_df,
+                    ladder_df,
                     formatters={
-                        "Corners For/G": _num_fmt(2),
-                        "Corners Ag/G": _num_fmt(2),
-                        "Shots/G": _num_fmt(1),
-                        "Blocked+OffT/G": _num_fmt(1),
+                        "Line": _num_fmt(1),
+                        "P(Over) %": _num_fmt(1, suffix="%"),
+                        "Fair Over": _num_fmt(2),
+                        "P(Under) %": _num_fmt(1, suffix="%"),
+                        "Fair Under": _num_fmt(2),
                     },
                 )
 
-            st.markdown("---")
-            st.markdown("**Check Exact Bookmaker / HKJC Line & Record Bet**")
-            k1, k2, k3, k4 = st.columns(4)
-            with k1:
-                bet_date = st.date_input("Match Date (HKT)", value=now_hkt().date())
-            with k2:
-                bet_side = st.selectbox("Side", ["Over", "Under"])
-            with k3:
-                bet_line = st.number_input("Corner Line", 5.5, 16.5, 9.5, 0.5)
-            with k4:
-                bet_odds = st.number_input("Offered HKJC Odds", 1.05, 8.00, 1.88, 0.01)
+                hp = team_stats.get(selected_league, {}).get(home_team, {})
+                ap = team_stats.get(selected_league, {}).get(away_team, {})
+                if hp and ap:
+                    st.markdown("**Last-10-Match Corner Drivers Profile**")
+                    prof_df = pd.DataFrame([
+                        {
+                            "Team": home_team,
+                            "Corners For/G": hp.get("avg_corners_for", "—"),
+                            "Corners Ag/G": hp.get("avg_corners_ag", "—"),
+                            "Shots/G": hp["avg_shots_for"] if pd.notna(hp.get("avg_shots_for")) else "—",
+                            "Blocked+OffT/G": hp["avg_blocked_off_shots"] if pd.notna(hp.get("avg_blocked_off_shots")) else "—",
+                            "HT 0-0 %": f"{hp['ht_0_0_rate']*100:.0f}%" if pd.notna(hp.get("ht_0_0_rate")) else "—",
+                            "Failed to Score %": f"{hp['no_goal_rate']*100:.0f}%" if pd.notna(hp.get("no_goal_rate")) else "—",
+                        },
+                        {
+                            "Team": away_team,
+                            "Corners For/G": ap.get("avg_corners_for", "—"),
+                            "Corners Ag/G": ap.get("avg_corners_ag", "—"),
+                            "Shots/G": ap["avg_shots_for"] if pd.notna(ap.get("avg_shots_for")) else "—",
+                            "Blocked+OffT/G": ap["avg_blocked_off_shots"] if pd.notna(ap.get("avg_blocked_off_shots")) else "—",
+                            "HT 0-0 %": f"{ap['ht_0_0_rate']*100:.0f}%" if pd.notna(ap.get("ht_0_0_rate")) else "—",
+                            "Failed to Score %": f"{ap['no_goal_rate']*100:.0f}%" if pd.notna(ap.get("no_goal_rate")) else "—",
+                        },
+                    ])
+                    render_copyable_table(
+                        prof_df,
+                        formatters={
+                            "Corners For/G": _num_fmt(2),
+                            "Corners Ag/G": _num_fmt(2),
+                            "Shots/G": _num_fmt(1),
+                            "Blocked+OffT/G": _num_fmt(1),
+                        },
+                    )
 
-            p_o, p_u, p_push, f_o, f_u = model.fair_odds_for_line(pred["mu_total"], pred["kappa"], bet_line)
-            sel_prob = p_o if bet_side == "Over" else p_u
-            sel_fair = f_o if bet_side == "Over" else f_u
-            ev_val = calculate_ev(sel_prob, bet_odds, p_push)
-            staking = calculate_staking(
-                sel_prob, bet_odds, ev_val, push_prob=p_push,
-                flat_unit=flat_unit, bankroll=bankroll,
-                sizing_mode=sizing_mode, min_ev_threshold=min_ev_threshold,
-            )
-            ho_calc = evaluate_holdout_play_worth(bundle, selected_league, bet_line, bet_side, sel_prob)
+                st.markdown("---")
+                st.markdown("**Check Exact Bookmaker / HKJC Line & Record Bet**")
+                k1, k2, k3, k4 = st.columns(4)
+                with k1:
+                    bet_date = st.date_input("Match Date (HKT)", value=now_hkt().date())
+                with k2:
+                    bet_side = st.selectbox("Side", ["Over", "Under"])
+                with k3:
+                    bet_line = st.number_input("Corner Line", 5.5, 16.5, 9.5, 0.5)
+                with k4:
+                    bet_odds = st.number_input("Offered HKJC Odds", 1.05, 8.00, 1.88, 0.01)
 
-            s1, s2, s3, s4, s5 = st.columns(5)
-            s1.metric(
-                "Model Win Prob",
-                f"{sel_prob*100:.1f}%",
-                f"Fair {sel_fair:.2f}" + (f" | Push {p_push*100:.1f}%" if p_push > 0 else ""),
-            )
-            s2.metric("Expected Value", f"{ev_val:+.2f}%", staking["confidence_tier"])
-            s3.metric(
-                f"Holdout Ref ({ho_calc['short_code']})",
-                ho_calc["model_wn"],
-                f"{ho_calc['tag']} | Lg {ho_calc['raw_wn']}",
-            )
-            s4.metric("Even (Flat) Stake", f"${staking['flat_stake']:.2f}")
-            s5.metric(
-                f"Confidence Stake ({sizing_mode})",
-                f"${staking['conf_stake']:.2f}",
-                f"¼-Kelly: {staking['kelly_pct']:.2f}%",
-            )
+                p_o, p_u, p_push, f_o, f_u = model.fair_odds_for_line(pred["mu_total"], pred["kappa"], bet_line)
+                sel_prob = p_o if bet_side == "Over" else p_u
+                sel_fair = f_o if bet_side == "Over" else f_u
+                ev_val = calculate_ev(sel_prob, bet_odds, p_push)
+                staking = calculate_staking(
+                    sel_prob, bet_odds, ev_val, push_prob=p_push,
+                    flat_unit=flat_unit, bankroll=bankroll,
+                    sizing_mode=sizing_mode, min_ev_threshold=min_ev_threshold,
+                )
+                ho_calc = evaluate_holdout_play_worth(bundle, selected_league, bet_line, bet_side, sel_prob)
 
-            notes_input = st.text_input("Pre-Match Notes (optional — e.g. wingers starting, weather, chasing must-win)")
-            allow_below = False
-            if not staking["is_play"]:
-                allow_below = st.checkbox(
-                    f"Override PASS warning and record anyway (logs Flat ${flat_unit:.0f} / Confidence $0)",
-                    value=False,
+                s1, s2, s3, s4, s5 = st.columns(5)
+                s1.metric(
+                    "Model Win Prob",
+                    f"{sel_prob*100:.1f}%",
+                    f"Fair {sel_fair:.2f}" + (f" | Push {p_push*100:.1f}%" if p_push > 0 else ""),
+                )
+                s2.metric("Expected Value", f"{ev_val:+.2f}%", staking["confidence_tier"])
+                s3.metric(
+                    f"Holdout Ref ({ho_calc['short_code']})",
+                    ho_calc["model_wn"],
+                    f"{ho_calc['tag']} | Lg {ho_calc['raw_wn']}",
+                )
+                s4.metric("Even (Flat) Stake", f"${staking['flat_stake']:.2f}")
+                s5.metric(
+                    f"Confidence Stake ({sizing_mode})",
+                    f"${staking['conf_stake']:.2f}",
+                    f"¼-Kelly: {staking['kelly_pct']:.2f}%",
                 )
 
-            if st.button(
-                "Record This Bet (Tracks Both Even & Confidence Sizing)",
-                type="primary",
-                width="stretch",
-                disabled=(not staking["is_play"] and not allow_below),
-            ):
-                rec_flat = staking["flat_stake"] if staking["is_play"] else round(float(flat_unit), 2)
-                rec_conf = staking["conf_stake"] if staking["is_play"] else 0.0
-                rec_date_str = bet_date.strftime("%Y-%m-%d")
-                base_note = notes_input.strip() if notes_input else ""
-                full_note = f"{base_note} [{model_tag}] | {ho_calc['worth_short']}".strip()
-                rec = {
-                    "bet_source": "manual_hkjc",
-                    "match_key": make_match_key(selected_league, rec_date_str, home_team, away_team),
-                    "match_date": rec_date_str,
-                    "kickoff_hkt": rec_date_str,
-                    "league": selected_league,
-                    "home_team": home_team,
-                    "away_team": away_team,
-                    "bet_side": bet_side,
-                    "line": float(bet_line),
-                    "odds": float(bet_odds),
-                    "model_exp_corners": round(pred["mu_total"], 2),
-                    "model_prob": round(sel_prob * 100.0, 1),
-                    "model_ev_pct": round(ev_val, 2),
-                    "tg": round(pred["TG"], 2),
-                    "sup": round(pred["SUP"], 2),
-                    "confidence_tier": staking["confidence_tier"],
-                    "kelly_pct": staking["kelly_pct"],
-                    "flat_stake": rec_flat,
-                    "conf_stake": rec_conf,
-                    "status": "Pending",
-                    "notes": full_note,
-                }
-                existing, _ = load_bets()
-                if bet_exists(existing, rec):
-                    st.warning("This exact match, side, and line is already recorded in your ledger.")
-                else:
-                    cnt, msg = insert_bets([rec])
-                    if cnt > 0:
-                        st.success(msg)
+                notes_input = st.text_input("Pre-Match Notes (optional — e.g. wingers starting, weather, chasing must-win)")
+                allow_below = False
+                if not staking["is_play"]:
+                    allow_below = st.checkbox(
+                        f"Override PASS warning and record anyway (logs Flat ${flat_unit:.0f} / Confidence $0)",
+                        value=False,
+                    )
+
+                if st.button(
+                    "Record This Bet (Tracks Both Even & Confidence Sizing)",
+                    type="primary",
+                    width="stretch",
+                    disabled=(not staking["is_play"] and not allow_below),
+                ):
+                    rec_flat = staking["flat_stake"] if staking["is_play"] else round(float(flat_unit), 2)
+                    rec_conf = staking["conf_stake"] if staking["is_play"] else 0.0
+                    rec_date_str = bet_date.strftime("%Y-%m-%d")
+                    base_note = notes_input.strip() if notes_input else ""
+                    full_note = f"{base_note} [{model_tag}] | {ho_calc['worth_short']}".strip()
+                    rec = {
+                        "bet_source": "manual_hkjc",
+                        "match_key": make_match_key(selected_league, rec_date_str, home_team, away_team),
+                        "match_date": rec_date_str,
+                        "kickoff_hkt": rec_date_str,
+                        "league": selected_league,
+                        "home_team": home_team,
+                        "away_team": away_team,
+                        "bet_side": bet_side,
+                        "line": float(bet_line),
+                        "odds": float(bet_odds),
+                        "model_exp_corners": round(pred["mu_total"], 2),
+                        "model_prob": round(sel_prob * 100.0, 1),
+                        "model_ev_pct": round(ev_val, 2),
+                        "tg": round(pred["TG"], 2),
+                        "sup": round(pred["SUP"], 2),
+                        "confidence_tier": staking["confidence_tier"],
+                        "kelly_pct": staking["kelly_pct"],
+                        "flat_stake": rec_flat,
+                        "conf_stake": rec_conf,
+                        "status": "Pending",
+                        "notes": full_note,
+                    }
+                    existing, _ = load_bets()
+                    if bet_exists(existing, rec):
+                        st.warning("This exact match, side, and line is already recorded in your ledger.")
                     else:
-                        st.error(msg)
+                        cnt, msg = insert_bets([rec])
+                        if cnt > 0:
+                            st.success(msg)
+                        else:
+                            st.error(msg)
 
 
 # ============================================================
@@ -2015,7 +2011,7 @@ with tab_diag:
 
 
 # ============================================================
-# TAB 5: LIVE HALF-TIME (HT) TRACKER & PHASE 2 LOGGER
+# TAB 2: LIVE HALF-TIME (HT) TRACKER & PHASE 2 LOGGER
 # ============================================================
 
 with tab_ht:
