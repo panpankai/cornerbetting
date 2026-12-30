@@ -503,19 +503,36 @@ def upsert_ht_ft_stats_from_sync(records: list[dict], existing_keys: set[str] | 
                     if row.get(ak) is None:
                         row.pop(ak, None)
 
-    try:
-        resp = requests.post(
-            f"{url}/rest/v1/{HT_FT_TABLE}",
-            headers=_headers(key, prefer="resolution=merge-duplicates,return=minimal"),
-            params={"on_conflict": "match_key"},
-            json=cleaned,
-            timeout=20,
-        )
-        if resp.status_code in (200, 201, 204):
-            return len(cleaned), f"Upserted {len(cleaned)} HT/FT stat row(s) to {HT_FT_TABLE}."
-        return 0, f"Supabase upsert failed ({resp.status_code}): {resp.text[:220]}"
-    except Exception as e:
-        return 0, f"Supabase upsert error: {e}"
+    # PostgREST requires every object in a bulk JSON array to share the exact same key set (else HTTP 400 PGRST102).
+    # Group rows by sorted key signature before upserting each homogeneous batch.
+    batches: dict[tuple[str, ...], list[dict]] = {}
+    for row in cleaned:
+        sig = tuple(sorted(row.keys()))
+        batches.setdefault(sig, []).append(row)
+
+    total_ok = 0
+    errors = []
+    for sig, batch_rows in batches.items():
+        try:
+            resp = requests.post(
+                f"{url}/rest/v1/{HT_FT_TABLE}",
+                headers=_headers(key, prefer="resolution=merge-duplicates,return=minimal"),
+                params={"on_conflict": "match_key"},
+                json=batch_rows,
+                timeout=20,
+            )
+            if resp.status_code in (200, 201, 204):
+                total_ok += len(batch_rows)
+            else:
+                errors.append(f"HTTP {resp.status_code}: {resp.text[:200]}")
+        except Exception as e:
+            errors.append(str(e))
+
+    if errors and total_ok == 0:
+        return 0, f"Supabase upsert failed: {' | '.join(errors)}"
+    if errors:
+        return total_ok, f"Partially upserted {total_ok}/{len(cleaned)} row(s). Errors: {' | '.join(errors)}"
+    return total_ok, f"Upserted {total_ok} HT/FT stat row(s) to {HT_FT_TABLE} ({len(batches)} batch(es))."
 
 
 def upsert_ht_hkjc_snapshot(record: dict, ft_already_synced: bool = False) -> tuple[bool, str]:
