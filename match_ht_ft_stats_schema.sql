@@ -85,3 +85,7 @@ CREATE TABLE IF NOT EXISTS match_ht_ft_stats (
 
 CREATE INDEX IF NOT EXISTS idx_match_ht_ft_league_date
     ON match_ht_ft_stats (league, match_date_utc DESC);
+
+-- Required when accessing via Supabase anon/publishable key (PostgREST role permissions)
+GRANT SELECT, INSERT, UPDATE ON public.match_ht_ft_stats TO anon, authenticated;
+
