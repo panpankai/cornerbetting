@@ -1093,13 +1093,13 @@ with tab_slate:
                 st.markdown("**Venue-Shrunk Rolling Corner Form (Editable for Lineups/Injuries)**")
                 v1, v2, v3, v4 = st.columns(4)
                 with v1:
-                    h_for = st.number_input(f"{home_team} Won (H)", 1.0, 12.0, float(dh_for), 0.1, key=f"hf_{selected_league}_{home_team}")
+                    h_for = st.number_input(f"{home_team} Won (H)", 1.0, 12.0, round(float(dh_for), 2), 0.1, key=f"hf_{selected_league}_{home_team}")
                 with v2:
-                    h_ag = st.number_input(f"{home_team} Conc (H)", 1.0, 12.0, float(dh_ag), 0.1, key=f"ha_{selected_league}_{home_team}")
+                    h_ag = st.number_input(f"{home_team} Conc (H)", 1.0, 12.0, round(float(dh_ag), 2), 0.1, key=f"ha_{selected_league}_{home_team}")
                 with v3:
-                    a_for = st.number_input(f"{away_team} Won (A)", 1.0, 12.0, float(da_for), 0.1, key=f"af_{selected_league}_{away_team}")
+                    a_for = st.number_input(f"{away_team} Won (A)", 1.0, 12.0, round(float(da_for), 2), 0.1, key=f"af_{selected_league}_{away_team}")
                 with v4:
-                    a_ag = st.number_input(f"{away_team} Conc (A)", 1.0, 12.0, float(da_ag), 0.1, key=f"aa_{selected_league}_{away_team}")
+                    a_ag = st.number_input(f"{away_team} Conc (A)", 1.0, 12.0, round(float(da_ag), 2), 0.1, key=f"aa_{selected_league}_{away_team}")
 
                 st.markdown("**Pre-Match 1X2 & Goals Odds**")
                 o1, o2, o3, o4, o5, o6 = st.columns(6)
@@ -1833,7 +1833,7 @@ with tab_diag:
     st.caption(
         f"**Causal Validation Architecture (Matches Production):** Warm-up 30% ({mt['pre_n']:,} matches, {mt['pre_date_min']} → {mt['pre_date_max']}) | "
         f"Train 50% ({mt['train_n']:,} matches, {mt['train_date_min']} → {mt['train_date_max']}) for β / κ̂ & Signal Tiers | "
-        f"Holdout 20% ({mt['test_n']:,} unseen future matches, {mt['test_date_min']} → {mt['test_date_max']}) scored with strictly past **120d HL** monthly offsets "
+        f"Holdout 20% ({mt['test_n']:,} unseen future matches, {mt['test_date_min']} → {mt['test_date_max']}) scored with strictly past **120d HL** weekly offsets "
         f"(vs. `Holdout Ref (Frozen 30%)` baseline). "
         f"**Live Production Engine:** causal **{prod_meta['anchor_mode']}** trained on {prod_meta['train_n']:,} matches "
         f"({prod_meta['train_date_min']} → {prod_meta['train_date_max']}). "

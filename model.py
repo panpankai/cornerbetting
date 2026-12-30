@@ -337,7 +337,7 @@ def mle_cond_nb_kappa(y, lam, kappa_cap=80.0, kappa_min=5.0) -> float:
 
 
 class LeagueTargetEncoder:
-    def __init__(self, m_mean=50.0, m_shape=100.0, kappa_cap=80.0):
+    def __init__(self, m_mean=35.0, m_shape=100.0, kappa_cap=80.0):
         self.m_mean = m_mean
         self.m_shape = m_shape
         self.kappa_cap = kappa_cap
@@ -349,6 +349,7 @@ class LeagueTargetEncoder:
         target_col="total_corners",
         half_life_days=None,
         ref_date=None,
+        compute_shape=True,
     ):
         y_all = pretrain_df[target_col].to_numpy(dtype=float)
         if half_life_days is not None and half_life_days > 0 and "Date" in pretrain_df.columns:
@@ -361,7 +362,11 @@ class LeagueTargetEncoder:
         w_sum_all = max(float(w_all.sum()), 1e-9)
         mu_all = float(np.sum(w_all * y_all) / w_sum_all)
         self.global_log_mean_ = float(np.log(max(mu_all, 1e-3)))
-        self.global_log_kappa_ = float(np.log(mle_nb_kappa(y_all, kappa_cap=self.kappa_cap, weights=w_all)))
+        self.global_log_kappa_ = (
+            float(np.log(mle_nb_kappa(y_all, kappa_cap=self.kappa_cap, weights=w_all)))
+            if compute_shape
+            else float(np.log(50.0))
+        )
         self.mean_map_ = {}
         self.shape_map_ = {}
 
@@ -371,11 +376,17 @@ class LeagueTargetEncoder:
             yk = grp[target_col].to_numpy(dtype=float)
             wk = grp["_w"].to_numpy(dtype=float)
             wk_sum = max(float(wk.sum()), 1e-9)
-            n_eff = float((wk_sum ** 2) / max(float(np.sum(wk ** 2)), 1e-12))
+            n_eff_kish = float((wk_sum ** 2) / max(float(np.sum(wk ** 2)), 1e-12))
+            # Use min(Kish n_eff, decayed match-equivalents wk_sum) so stale prior-season weights
+            # across a 90-day summer break shrink properly toward the current global mean.
+            n_eff_mean = min(n_eff_kish, wk_sum)
             lm = float(np.log(max(float(np.sum(wk * yk) / wk_sum), 1e-3)))
-            lk = float(np.log(mle_nb_kappa(yk, kappa_cap=self.kappa_cap, weights=wk)))
-            self.mean_map_[lg] = (n_eff * lm + self.m_mean * self.global_log_mean_) / (n_eff + self.m_mean)
-            self.shape_map_[lg] = (n_eff * lk + self.m_shape * self.global_log_kappa_) / (n_eff + self.m_shape)
+            self.mean_map_[lg] = (n_eff_mean * lm + self.m_mean * self.global_log_mean_) / (n_eff_mean + self.m_mean)
+            if compute_shape:
+                lk = float(np.log(mle_nb_kappa(yk, kappa_cap=self.kappa_cap, weights=wk)))
+                self.shape_map_[lg] = (n_eff_kish * lk + self.m_shape * self.global_log_kappa_) / (n_eff_kish + self.m_shape)
+            else:
+                self.shape_map_[lg] = self.global_log_kappa_
         return self
 
     def transform(self, df, league_col="league"):
@@ -822,7 +833,9 @@ def fetch_all_football_data(seasons=DEFAULT_SEASONS) -> tuple[pd.DataFrame, list
     if not frames:
         return pd.DataFrame(), notes
 
-    combined = pd.concat(frames, ignore_index=True).sort_values("Date").reset_index(drop=True)
+    combined = pd.concat(frames, ignore_index=True).sort_values(
+        ["Date", "league", "HomeTeam", "AwayTeam"], kind="mergesort"
+    ).reset_index(drop=True)
     return combined, notes
 
 
@@ -849,6 +862,83 @@ def fetch_latest_results_fresh(league_name: str, seasons=("2627", "2526")) -> pd
     return pd.concat(dfs, ignore_index=True).sort_values("Date").reset_index(drop=True)
 
 
+def _compute_causal_league_venue_baselines(
+    long_df: pd.DataFrame,
+    half_life_days: float = 120.0,
+    prior_weight: float = 25.0,
+) -> tuple[pd.DataFrame, dict]:
+    """
+    Compute strictly-prior (< Date) exponentially time-decayed league-venue baselines
+    matching the 120d-HL league offset horizon, plus live post-latest-match baselines
+    for `league_defaults`. Prevents multi-year regime drift from contaminating team log-ratios.
+    """
+    stat_specs = [
+        ("c_for", "lg_c_for_base", {"H": 5.4, "A": 4.4}),
+        ("c_ag", "lg_c_ag_base", {"H": 4.4, "A": 5.4}),
+        ("s_for", "lg_s_for_base", {"H": 13.8, "A": 11.2}),
+        ("s_ag", "lg_s_ag_base", {"H": 11.2, "A": 13.8}),
+    ]
+    out_df = long_df.copy()
+    for _, out_col, _ in stat_specs:
+        out_df[out_col] = np.nan
+
+    global_max_day = (
+        int(out_df["Date"].to_numpy(dtype="datetime64[D]").astype(np.int64).max())
+        if not out_df.empty
+        else 0
+    )
+    live_bases: dict[tuple[str, str], dict[str, float]] = {}
+
+    for (lg, side), grp in out_df.groupby(["league", "side"], sort=False):
+        idx = grp.index.to_numpy()
+        days = grp["Date"].to_numpy(dtype="datetime64[D]").astype(np.int64)
+        n_g = len(days)
+        live_rec: dict[str, float] = {}
+
+        for raw_col, out_col, priors in stat_specs:
+            mu0 = float(priors[side])
+            vals = pd.to_numeric(grp[raw_col], errors="coerce").to_numpy(dtype=float)
+            col_out = np.empty(n_g, dtype=float)
+            w_num = 0.0
+            w_den = 0.0
+            prev_day = None
+            i = 0
+            while i < n_g:
+                cur_day = days[i]
+                j = i + 1
+                while j < n_g and days[j] == cur_day:
+                    j += 1
+                if prev_day is not None:
+                    delta = max(0, int(cur_day - prev_day))
+                    decay = 0.5 ** (delta / float(half_life_days))
+                    w_num *= decay
+                    w_den *= decay
+                # Strictly prior (< cur_day) decayed baseline for all matches on cur_day
+                col_out[i:j] = (w_num + prior_weight * mu0) / (w_den + prior_weight)
+
+                chunk = vals[i:j]
+                valid = np.isfinite(chunk)
+                if valid.any():
+                    w_num += float(chunk[valid].sum())
+                    w_den += float(valid.sum())
+                prev_day = cur_day
+                i = j
+
+            out_df.loc[idx, out_col] = col_out
+
+            if prev_day is not None:
+                tail_delta = max(0, int(global_max_day - prev_day))
+                tail_decay = 0.5 ** (tail_delta / float(half_life_days))
+                live_val = (w_num * tail_decay + prior_weight * mu0) / (w_den * tail_decay + prior_weight)
+            else:
+                live_val = mu0
+            live_rec[raw_col] = float(live_val)
+
+        live_bases[(lg, side)] = live_rec
+
+    return out_df, live_bases
+
+
 def add_rolling_team_features(
     df,
     window=10,
@@ -856,15 +946,16 @@ def add_rolling_team_features(
     ewm_halflife_ov=14.0,
     ewm_halflife_v=10.0,
     venue_shrink=4.0,
-    eb_corner_shrink=8.0,
-    eb_shot_shrink=6.0,
+    eb_corner_shrink=5.0,
+    eb_shot_shrink=4.0,
+    lg_base_hl_days=120.0,
     min_prior=3,
 ):
     """
     Leak-free EB-shrunk EWMA venue corner & shot features expressed relative to
-    strictly prior league-venue baselines (plus last-10 corner-driver profiles).
+    time-matched 120d-HL strictly prior league-venue baselines.
     """
-    work = df.sort_values("Date").reset_index(drop=True).copy()
+    work = df.sort_values("Date", kind="mergesort").reset_index(drop=True).copy()
     work["match_idx"] = np.arange(len(work))
 
     home_app = work[["match_idx", "Date", "league", "HomeTeam", "HC", "AC", "HS", "AS", "HST", "HTHG", "HTAG", "FTHG"]].rename(
@@ -878,46 +969,56 @@ def add_rolling_team_features(
     away_app["side"] = "A"
 
     long_df = pd.concat([home_app, away_app], ignore_index=True)
-    long_df = long_df.sort_values(["Date", "match_idx"]).reset_index(drop=True)
+    long_df = long_df.sort_values(["Date", "match_idx"], kind="mergesort").reset_index(drop=True)
 
-    # Strictly prior league-venue baselines (no future leakage)
-    lsgrp = long_df.groupby(["league", "side"])
-    long_df["lg_c_for_base"] = lsgrp["c_for"].transform(lambda s: s.shift(1).expanding(min_periods=1).mean())
-    long_df["lg_c_ag_base"] = lsgrp["c_ag"].transform(lambda s: s.shift(1).expanding(min_periods=1).mean())
-    long_df["lg_s_for_base"] = lsgrp["s_for"].transform(lambda s: s.shift(1).expanding(min_periods=1).mean())
-    long_df["lg_s_ag_base"] = lsgrp["s_ag"].transform(lambda s: s.shift(1).expanding(min_periods=1).mean())
+    # Time-matched 120d-HL strictly prior (< Date) league-venue baselines (eliminates 3.5-yr drift leak)
+    long_df, live_bases = _compute_causal_league_venue_baselines(
+        long_df, half_life_days=lg_base_hl_days, prior_weight=25.0
+    )
 
-    long_df["lg_c_for_base"] = long_df["lg_c_for_base"].fillna(long_df["side"].map({"H": 5.4, "A": 4.4}))
-    long_df["lg_c_ag_base"] = long_df["lg_c_ag_base"].fillna(long_df["side"].map({"H": 4.4, "A": 5.4}))
-    long_df["lg_s_for_base"] = long_df["lg_s_for_base"].fillna(long_df["side"].map({"H": 13.8, "A": 11.2}))
-    long_df["lg_s_ag_base"] = long_df["lg_s_ag_base"].fillna(long_df["side"].map({"H": 11.2, "A": 13.8}))
+    # Mask shot baselines where raw shot data is missing so numerator & denominator EWMAs align 1:1
+    long_df["_s_for_base_m"] = long_df["lg_s_for_base"].where(long_df["s_for"].notna())
+    long_df["_s_ag_base_m"] = long_df["lg_s_ag_base"].where(long_df["s_ag"].notna())
 
-    # Strictly prior overall EWMA (longer memory -> much lower errors-in-variables noise)
+    # Strictly prior overall EWMAs + matched baseline EWMAs -> dimensionless schedule- & regime-free multipliers
     grp = long_df.groupby("team")
-    long_df["ov_for"] = grp["c_for"].transform(lambda s: s.shift(1).ewm(halflife=ewm_halflife_ov, min_periods=1, ignore_na=True).mean())
-    long_df["ov_ag"] = grp["c_ag"].transform(lambda s: s.shift(1).ewm(halflife=ewm_halflife_ov, min_periods=1, ignore_na=True).mean())
-    long_df["ov_s_for"] = grp["s_for"].transform(lambda s: s.shift(1).ewm(halflife=ewm_halflife_ov, min_periods=1, ignore_na=True).mean())
-    long_df["ov_s_ag"] = grp["s_ag"].transform(lambda s: s.shift(1).ewm(halflife=ewm_halflife_ov, min_periods=1, ignore_na=True).mean())
+    ov_for = grp["c_for"].transform(lambda s: s.shift(1).ewm(halflife=ewm_halflife_ov, min_periods=1, ignore_na=True).mean())
+    ov_ag = grp["c_ag"].transform(lambda s: s.shift(1).ewm(halflife=ewm_halflife_ov, min_periods=1, ignore_na=True).mean())
+    ov_s_for = grp["s_for"].transform(lambda s: s.shift(1).ewm(halflife=ewm_halflife_ov, min_periods=1, ignore_na=True).mean())
+    ov_s_ag = grp["s_ag"].transform(lambda s: s.shift(1).ewm(halflife=ewm_halflife_ov, min_periods=1, ignore_na=True).mean())
+
+    ov_for_b = grp["lg_c_for_base"].transform(lambda s: s.shift(1).ewm(halflife=ewm_halflife_ov, min_periods=1, ignore_na=True).mean())
+    ov_ag_b = grp["lg_c_ag_base"].transform(lambda s: s.shift(1).ewm(halflife=ewm_halflife_ov, min_periods=1, ignore_na=True).mean())
+    ov_s_for_b = grp["_s_for_base_m"].transform(lambda s: s.shift(1).ewm(halflife=ewm_halflife_ov, min_periods=1, ignore_na=True).mean())
+    ov_s_ag_b = grp["_s_ag_base_m"].transform(lambda s: s.shift(1).ewm(halflife=ewm_halflife_ov, min_periods=1, ignore_na=True).mean())
     long_df["prior_games"] = grp.cumcount()
 
-    # Strictly prior venue EWMA blended with overall EWMA, then EB-shrunk to league-venue baseline
+    # Strictly prior venue EWMAs + matched venue baseline EWMAs
     vgrp = long_df.groupby(["team", "side"])
-    long_df["v_for"] = vgrp["c_for"].transform(lambda s: s.shift(1).ewm(halflife=ewm_halflife_v, min_periods=1, ignore_na=True).mean())
-    long_df["v_ag"] = vgrp["c_ag"].transform(lambda s: s.shift(1).ewm(halflife=ewm_halflife_v, min_periods=1, ignore_na=True).mean())
-    long_df["v_s_for"] = vgrp["s_for"].transform(lambda s: s.shift(1).ewm(halflife=ewm_halflife_v, min_periods=1, ignore_na=True).mean())
-    long_df["v_s_ag"] = vgrp["s_ag"].transform(lambda s: s.shift(1).ewm(halflife=ewm_halflife_v, min_periods=1, ignore_na=True).mean())
+    v_for = vgrp["c_for"].transform(lambda s: s.shift(1).ewm(halflife=ewm_halflife_v, min_periods=1, ignore_na=True).mean())
+    v_ag = vgrp["c_ag"].transform(lambda s: s.shift(1).ewm(halflife=ewm_halflife_v, min_periods=1, ignore_na=True).mean())
+    v_s_for = vgrp["s_for"].transform(lambda s: s.shift(1).ewm(halflife=ewm_halflife_v, min_periods=1, ignore_na=True).mean())
+    v_s_ag = vgrp["s_ag"].transform(lambda s: s.shift(1).ewm(halflife=ewm_halflife_v, min_periods=1, ignore_na=True).mean())
+
+    v_for_b = vgrp["lg_c_for_base"].transform(lambda s: s.shift(1).ewm(halflife=ewm_halflife_v, min_periods=1, ignore_na=True).mean())
+    v_ag_b = vgrp["lg_c_ag_base"].transform(lambda s: s.shift(1).ewm(halflife=ewm_halflife_v, min_periods=1, ignore_na=True).mean())
+    v_s_for_b = vgrp["_s_for_base_m"].transform(lambda s: s.shift(1).ewm(halflife=ewm_halflife_v, min_periods=1, ignore_na=True).mean())
+    v_s_ag_b = vgrp["_s_ag_base_m"].transform(lambda s: s.shift(1).ewm(halflife=ewm_halflife_v, min_periods=1, ignore_na=True).mean())
+
     v_n = vgrp.cumcount().clip(upper=20).astype(float)
-    ov_n = long_df["prior_games"].clip(upper=24).astype(float)
+    ov_n = long_df["prior_games"].clip(upper=25).astype(float)
 
-    raw_c_for = (v_n * long_df["v_for"].fillna(long_df["ov_for"]) + venue_shrink * long_df["ov_for"]) / (v_n + venue_shrink)
-    raw_c_ag = (v_n * long_df["v_ag"].fillna(long_df["ov_ag"]) + venue_shrink * long_df["ov_ag"]) / (v_n + venue_shrink)
-    raw_s_for = (v_n * long_df["v_s_for"].fillna(long_df["ov_s_for"]) + venue_shrink * long_df["ov_s_for"]) / (v_n + venue_shrink)
-    raw_s_ag = (v_n * long_df["v_s_ag"].fillna(long_df["ov_s_ag"]) + venue_shrink * long_df["ov_s_ag"]) / (v_n + venue_shrink)
+    def _shrunk_eff_series(v_num, v_den, ov_num, ov_den, cur_base, k_eb):
+        r_ov = (ov_num / ov_den.clip(lower=0.5)).fillna(1.0)
+        r_v = (v_num / v_den.clip(lower=0.5)).fillna(r_ov)
+        r_raw = (v_n * r_v + venue_shrink * r_ov) / (v_n + venue_shrink)
+        r_eff = (ov_n * r_raw + k_eb * 1.0) / (ov_n + k_eb)
+        return cur_base * r_eff
 
-    long_df["eff_for"] = (ov_n * raw_c_for.fillna(long_df["lg_c_for_base"]) + eb_corner_shrink * long_df["lg_c_for_base"]) / (ov_n + eb_corner_shrink)
-    long_df["eff_ag"] = (ov_n * raw_c_ag.fillna(long_df["lg_c_ag_base"]) + eb_corner_shrink * long_df["lg_c_ag_base"]) / (ov_n + eb_corner_shrink)
-    long_df["eff_s_for"] = (ov_n * raw_s_for.fillna(long_df["lg_s_for_base"]) + eb_shot_shrink * long_df["lg_s_for_base"]) / (ov_n + eb_shot_shrink)
-    long_df["eff_s_ag"] = (ov_n * raw_s_ag.fillna(long_df["lg_s_ag_base"]) + eb_shot_shrink * long_df["lg_s_ag_base"]) / (ov_n + eb_shot_shrink)
+    long_df["eff_for"] = _shrunk_eff_series(v_for, v_for_b, ov_for, ov_for_b, long_df["lg_c_for_base"], eb_corner_shrink)
+    long_df["eff_ag"] = _shrunk_eff_series(v_ag, v_ag_b, ov_ag, ov_ag_b, long_df["lg_c_ag_base"], eb_corner_shrink)
+    long_df["eff_s_for"] = _shrunk_eff_series(v_s_for, v_s_for_b, ov_s_for, ov_s_for_b, long_df["lg_s_for_base"], eb_shot_shrink)
+    long_df["eff_s_ag"] = _shrunk_eff_series(v_s_ag, v_s_ag_b, ov_s_ag, ov_s_ag_b, long_df["lg_s_ag_base"], eb_shot_shrink)
 
     h_feat = long_df[long_df["side"] == "H"][[
         "match_idx", "eff_for", "eff_ag", "eff_s_for", "eff_s_ag",
@@ -950,77 +1051,83 @@ def add_rolling_team_features(
 
     work = work.merge(h_feat, on="match_idx", how="left").merge(a_feat, on="match_idx", how="left")
 
-    # Latest EB-shrunk EWMA team profiles (including most recent completed match) for live inference
+    # Latest EB-shrunk EWMA team profiles anchored to current 120d-HL live league-venue baselines
     team_stats = {}
     league_defaults = {}
     for lg, lg_grp in long_df.groupby("league"):
-        h_lg = lg_grp[lg_grp["side"] == "H"]
-        a_lg = lg_grp[lg_grp["side"] == "A"]
-        lg_hf = float(h_lg["c_for"].mean())
-        lg_ha = float(h_lg["c_ag"].mean())
-        lg_af = float(a_lg["c_for"].mean())
-        lg_aa = float(a_lg["c_ag"].mean())
-        lg_hsf = float(np.nanmean(h_lg["s_for"])) if h_lg["s_for"].notna().any() else 13.8
-        lg_hsa = float(np.nanmean(h_lg["s_ag"])) if h_lg["s_ag"].notna().any() else 11.2
-        lg_asf = float(np.nanmean(a_lg["s_for"])) if a_lg["s_for"].notna().any() else 11.2
-        lg_asa = float(np.nanmean(a_lg["s_ag"])) if a_lg["s_ag"].notna().any() else 13.8
+        hb = live_bases.get((lg, "H"), {})
+        ab = live_bases.get((lg, "A"), {})
+        lg_hf = float(hb.get("c_for", 5.4))
+        lg_ha = float(hb.get("c_ag", 4.4))
+        lg_af = float(ab.get("c_for", 4.4))
+        lg_aa = float(ab.get("c_ag", 5.4))
+        lg_hsf = float(hb.get("s_for", 13.8))
+        lg_hsa = float(hb.get("s_ag", 11.2))
+        lg_asf = float(ab.get("s_for", 11.2))
+        lg_asa = float(ab.get("s_ag", 13.8))
 
         league_defaults[lg] = {
-            "home_for": round(lg_hf, 2),
-            "home_ag": round(lg_ha, 2),
-            "away_for": round(lg_af, 2),
-            "away_ag": round(lg_aa, 2),
-            "home_shots_for": round(lg_hsf, 2),
-            "home_shots_ag": round(lg_hsa, 2),
-            "away_shots_for": round(lg_asf, 2),
-            "away_shots_ag": round(lg_asa, 2),
+            "home_for": round(lg_hf, 4),
+            "home_ag": round(lg_ha, 4),
+            "away_for": round(lg_af, 4),
+            "away_ag": round(lg_aa, 4),
+            "home_shots_for": round(lg_hsf, 4),
+            "home_shots_ag": round(lg_hsa, 4),
+            "away_shots_for": round(lg_asf, 4),
+            "away_shots_ag": round(lg_asa, 4),
         }
 
-        def _ewm_last(ser, hl):
-            s = pd.to_numeric(ser, errors="coerce").dropna()
-            if s.empty:
+        def _ewm_ratio_last(val_ser, base_ser, hl):
+            v_s = pd.to_numeric(val_ser, errors="coerce")
+            b_s = pd.to_numeric(base_ser, errors="coerce").where(v_s.notna())
+            v_clean = v_s.dropna()
+            b_clean = b_s.dropna()
+            if v_clean.empty or b_clean.empty:
                 return np.nan
-            return float(s.ewm(halflife=hl, min_periods=1).mean().iloc[-1])
+            num = float(v_clean.ewm(halflife=hl, min_periods=1, ignore_na=True).mean().iloc[-1])
+            den = max(float(b_clean.ewm(halflife=hl, min_periods=1, ignore_na=True).mean().iloc[-1]), 0.5)
+            return num / den
 
         lg_dict = {}
         for tm, tgrp in lg_grp.groupby("team"):
-            n_tot = float(min(len(tgrp), 24))
+            n_tot = float(min(len(tgrp), 25))
             h_sub = tgrp[tgrp["side"] == "H"]
             a_sub = tgrp[tgrp["side"] == "A"]
             nh = float(min(len(h_sub), 20))
             na = float(min(len(a_sub), 20))
 
-            ov_ef = _ewm_last(tgrp["c_for"], ewm_halflife_ov)
-            ov_ea = _ewm_last(tgrp["c_ag"], ewm_halflife_ov)
-            ov_sf = _ewm_last(tgrp["s_for"], ewm_halflife_ov)
-            ov_sa = _ewm_last(tgrp["s_ag"], ewm_halflife_ov)
+            r_ov_ef = _ewm_ratio_last(tgrp["c_for"], tgrp["lg_c_for_base"], ewm_halflife_ov)
+            r_ov_ea = _ewm_ratio_last(tgrp["c_ag"], tgrp["lg_c_ag_base"], ewm_halflife_ov)
+            r_ov_sf = _ewm_ratio_last(tgrp["s_for"], tgrp["lg_s_for_base"], ewm_halflife_ov)
+            r_ov_sa = _ewm_ratio_last(tgrp["s_ag"], tgrp["lg_s_ag_base"], ewm_halflife_ov)
 
-            vh_ef = _ewm_last(h_sub["c_for"], ewm_halflife_v)
-            vh_ea = _ewm_last(h_sub["c_ag"], ewm_halflife_v)
-            va_ef = _ewm_last(a_sub["c_for"], ewm_halflife_v)
-            va_ea = _ewm_last(a_sub["c_ag"], ewm_halflife_v)
+            r_vh_ef = _ewm_ratio_last(h_sub["c_for"], h_sub["lg_c_for_base"], ewm_halflife_v)
+            r_vh_ea = _ewm_ratio_last(h_sub["c_ag"], h_sub["lg_c_ag_base"], ewm_halflife_v)
+            r_va_ef = _ewm_ratio_last(a_sub["c_for"], a_sub["lg_c_for_base"], ewm_halflife_v)
+            r_va_ea = _ewm_ratio_last(a_sub["c_ag"], a_sub["lg_c_ag_base"], ewm_halflife_v)
 
-            vh_sf = _ewm_last(h_sub["s_for"], ewm_halflife_v)
-            vh_sa = _ewm_last(h_sub["s_ag"], ewm_halflife_v)
-            va_sf = _ewm_last(a_sub["s_for"], ewm_halflife_v)
-            va_sa = _ewm_last(a_sub["s_ag"], ewm_halflife_v)
+            r_vh_sf = _ewm_ratio_last(h_sub["s_for"], h_sub["lg_s_for_base"], ewm_halflife_v)
+            r_vh_sa = _ewm_ratio_last(h_sub["s_ag"], h_sub["lg_s_ag_base"], ewm_halflife_v)
+            r_va_sf = _ewm_ratio_last(a_sub["s_for"], a_sub["lg_s_for_base"], ewm_halflife_v)
+            r_va_sa = _ewm_ratio_last(a_sub["s_ag"], a_sub["lg_s_ag_base"], ewm_halflife_v)
 
-            def _blend_shrink(v_val, ov_val, n_v, lg_base, k_eb):
-                if np.isnan(ov_val):
+            def _blend_shrink_ratio(r_v_val, r_ov_val, n_v, lg_base, k_eb):
+                if np.isnan(r_ov_val):
                     return lg_base
-                v_use = ov_val if np.isnan(v_val) else v_val
-                raw = (n_v * v_use + venue_shrink * ov_val) / (n_v + venue_shrink)
-                return (n_tot * raw + k_eb * lg_base) / (n_tot + k_eb)
+                rv_use = r_ov_val if np.isnan(r_v_val) else r_v_val
+                r_raw = (n_v * rv_use + venue_shrink * r_ov_val) / (n_v + venue_shrink)
+                r_eff = (n_tot * r_raw + k_eb * 1.0) / (n_tot + k_eb)
+                return lg_base * r_eff
 
-            hf = _blend_shrink(vh_ef, ov_ef, nh, lg_hf, eb_corner_shrink)
-            ha = _blend_shrink(vh_ea, ov_ea, nh, lg_ha, eb_corner_shrink)
-            af = _blend_shrink(va_ef, ov_ef, na, lg_af, eb_corner_shrink)
-            aa = _blend_shrink(va_ea, ov_ea, na, lg_aa, eb_corner_shrink)
+            hf = _blend_shrink_ratio(r_vh_ef, r_ov_ef, nh, lg_hf, eb_corner_shrink)
+            ha = _blend_shrink_ratio(r_vh_ea, r_ov_ea, nh, lg_ha, eb_corner_shrink)
+            af = _blend_shrink_ratio(r_va_ef, r_ov_ef, na, lg_af, eb_corner_shrink)
+            aa = _blend_shrink_ratio(r_va_ea, r_ov_ea, na, lg_aa, eb_corner_shrink)
 
-            hsf = _blend_shrink(vh_sf, ov_sf, nh, lg_hsf, eb_shot_shrink)
-            hsa = _blend_shrink(vh_sa, ov_sa, nh, lg_hsa, eb_shot_shrink)
-            asf = _blend_shrink(va_sf, ov_sf, na, lg_asf, eb_shot_shrink)
-            asa = _blend_shrink(va_sa, ov_sa, na, lg_asa, eb_shot_shrink)
+            hsf = _blend_shrink_ratio(r_vh_sf, r_ov_sf, nh, lg_hsf, eb_shot_shrink)
+            hsa = _blend_shrink_ratio(r_vh_sa, r_ov_sa, nh, lg_hsa, eb_shot_shrink)
+            asf = _blend_shrink_ratio(r_va_sf, r_ov_sf, na, lg_asf, eb_shot_shrink)
+            asa = _blend_shrink_ratio(r_va_sa, r_ov_sa, na, lg_asa, eb_shot_shrink)
 
             # Display-only last-10 corner driver profile (fixing NaN score masking)
             tail_all = tgrp.tail(window)
@@ -1033,14 +1140,14 @@ def add_rolling_team_features(
             no_g_rate = float((tail_all.loc[g_valid, "g_for"] == 0).mean()) if g_valid.any() else np.nan
 
             lg_dict[tm] = {
-                "home_for": round(hf, 2),
-                "home_ag": round(ha, 2),
-                "away_for": round(af, 2),
-                "away_ag": round(aa, 2),
-                "home_shots_for": round(hsf, 2),
-                "home_shots_ag": round(hsa, 2),
-                "away_shots_for": round(asf, 2),
-                "away_shots_ag": round(asa, 2),
+                "home_for": round(hf, 4),
+                "home_ag": round(ha, 4),
+                "away_for": round(af, 4),
+                "away_ag": round(aa, 4),
+                "home_shots_for": round(hsf, 4),
+                "home_shots_ag": round(hsa, 4),
+                "away_shots_for": round(asf, 4),
+                "away_shots_ag": round(asa, 4),
                 "avg_corners_for": round(float(tail_all["c_for"].mean()), 2),
                 "avg_corners_ag": round(float(tail_all["c_ag"].mean()), 2),
                 "avg_shots_for": round(float(np.nanmean(s_for)), 1) if not np.all(np.isnan(s_for)) else np.nan,
@@ -1136,44 +1243,43 @@ def _fmt_wn_roi(wins: int, total: int, raw_pct_frac: float, vig_margin: float) -
 
 def _compute_causal_league_encoding(
     feat_df: pd.DataFrame,
-    m_mean: float = 50.0,
+    m_mean: float = 35.0,
     m_shape: float = 100.0,
     rolling_days: int = 730,
-    half_life_days: float | None = 180.0,
+    half_life_days: float | None = 120.0,
 ) -> pd.DataFrame:
     """
-    Leak-free causal monthly league target encoding for the Production (100%) model.
-    Every match in month M is encoded strictly from prior matches (< month_start),
+    Leak-free causal weekly league target encoding for Validation & Production models.
+    Every match in week W is encoded strictly from prior matches (< week_start Monday 00:00),
     using an exponentially time-decayed rolling 2-season window.
     """
-    work = feat_df.sort_values("Date").reset_index(drop=True).copy()
-    months = work["Date"].dt.to_period("M")
+    work = feat_df.sort_values("Date", kind="mergesort").reset_index(drop=True).copy()
+    week_starts = work["Date"].dt.normalize() - pd.to_timedelta(work["Date"].dt.weekday, unit="D")
     enc_mean = np.full(len(work), np.nan, dtype=float)
     enc_shape = np.full(len(work), np.nan, dtype=float)
 
     fallback_mean = float(np.log(max(work["total_corners"].iloc[: min(100, len(work))].mean(), 1e-3)))
     fallback_shape = float(np.log(50.0))
 
-    for period in months.unique():
-        mask_m = (months == period).to_numpy()
-        month_start = period.to_timestamp()
-        cutoff_start = month_start - pd.Timedelta(days=rolling_days)
+    for wk_start in week_starts.unique():
+        mask_w = (week_starts == wk_start).to_numpy()
+        cutoff_start = wk_start - pd.Timedelta(days=rolling_days)
 
-        prior = work[work["Date"] < month_start]
+        prior = work[work["Date"] < wk_start]
         if len(prior) < 30:
-            enc_mean[mask_m] = fallback_mean
-            enc_shape[mask_m] = fallback_shape
+            enc_mean[mask_w] = fallback_mean
+            enc_shape[mask_w] = fallback_shape
             continue
 
         recent_prior = prior[prior["Date"] >= cutoff_start]
         src = recent_prior if len(recent_prior) >= 200 else prior
 
-        enc_m = LeagueTargetEncoder(m_mean=m_mean, m_shape=m_shape).fit(
-            src, half_life_days=half_life_days, ref_date=month_start
+        enc_w = LeagueTargetEncoder(m_mean=m_mean, m_shape=m_shape).fit(
+            src, half_life_days=half_life_days, ref_date=wk_start, compute_shape=False
         )
-        lg_slice = work.loc[mask_m, "league"]
-        enc_mean[mask_m] = lg_slice.map(enc_m.mean_map_).fillna(enc_m.global_log_mean_).to_numpy(dtype=float)
-        enc_shape[mask_m] = lg_slice.map(enc_m.shape_map_).fillna(enc_m.global_log_kappa_).to_numpy(dtype=float)
+        lg_slice = work.loc[mask_w, "league"]
+        enc_mean[mask_w] = lg_slice.map(enc_w.mean_map_).fillna(enc_w.global_log_mean_).to_numpy(dtype=float)
+        enc_shape[mask_w] = fallback_shape
 
     work["enc_league_mean"] = enc_mean
     work["enc_league_shape"] = enc_shape
@@ -1541,7 +1647,9 @@ def train_polyu_bundle(_raw_df: pd.DataFrame, n_rows: int, max_date_str: str) ->
       1) Validation Model (strict 30% Pre-Train / 50% Train / 20% Holdout) for Tab 4 & Holdout Edge tags.
       2) Production Model (causal exponentially decayed rolling anchors + latest matches up to today).
     """
-    df = _raw_df.sort_values("Date").reset_index(drop=True).copy()
+    df = _raw_df.sort_values(
+        ["Date", "league", "HomeTeam", "AwayTeam"], kind="mergesort"
+    ).reset_index(drop=True).copy()
 
     tgs, sups = [], []
     for row in df.itertuples(index=False):
@@ -1555,16 +1663,18 @@ def train_polyu_bundle(_raw_df: pd.DataFrame, n_rows: int, max_date_str: str) ->
     df["TG"] = tgs
     df["SUP"] = sups
 
-    feat_df, team_stats, league_defaults = add_rolling_team_features(df, window=10, venue_window=8, min_prior=3)
+    prod_hl_days = 120.0
+    feat_df, team_stats, league_defaults = add_rolling_team_features(
+        df, window=10, venue_window=8, lg_base_hl_days=prod_hl_days, min_prior=3
+    )
 
     n = len(feat_df)
     i_pre = int(n * 0.30)
     i_trn = int(n * 0.80)
 
-    # Causal 120d-HL monthly league encoding (strictly past < month_start for every match)
-    prod_hl_days = 120.0
+    # Causal 120d-HL weekly league encoding (strictly past < week_start for every match)
     causal_df = _compute_causal_league_encoding(
-        feat_df, m_mean=50.0, m_shape=100.0, rolling_days=730, half_life_days=prod_hl_days
+        feat_df, m_mean=35.0, m_shape=100.0, rolling_days=730, half_life_days=prod_hl_days
     )
 
     pretrain_df = feat_df.iloc[:i_pre]
@@ -1585,7 +1695,7 @@ def train_polyu_bundle(_raw_df: pd.DataFrame, n_rows: int, max_date_str: str) ->
     ]
     if len(val_anchor_df) < 500:
         val_anchor_df = pretrain_df
-    encoder = LeagueTargetEncoder(m_mean=50.0, m_shape=100.0, kappa_cap=80.0).fit(
+    encoder = LeagueTargetEncoder(m_mean=35.0, m_shape=100.0, kappa_cap=80.0).fit(
         val_anchor_df, half_life_days=prod_hl_days, ref_date=val_anchor_end
     )
 
@@ -1648,7 +1758,7 @@ def train_polyu_bundle(_raw_df: pd.DataFrame, n_rows: int, max_date_str: str) ->
     prod_anchor_df = feat_df[feat_df["Date"] >= (max_dt - pd.Timedelta(days=730))]
     if len(prod_anchor_df) < 500:
         prod_anchor_df = feat_df.iloc[i_pre:]
-    prod_encoder = LeagueTargetEncoder(m_mean=50.0, m_shape=100.0, kappa_cap=80.0).fit(
+    prod_encoder = LeagueTargetEncoder(m_mean=35.0, m_shape=100.0, kappa_cap=80.0).fit(
         prod_anchor_df, half_life_days=prod_hl_days, ref_date=max_dt
     )
 
