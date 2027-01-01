@@ -1004,6 +1004,7 @@ with tab_slate:
                     ed_in_df,
                     width="stretch",
                     hide_index=True,
+                    column_order=["Sel?"] + display_cols,
                     disabled=disabled_cols,
                     column_config={
                         "Sel?": st.column_config.CheckboxColumn("Sel?", default=False),
