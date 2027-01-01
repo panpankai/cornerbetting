@@ -606,8 +606,41 @@ with tab_slate:
     elif dmeta and dmeta.get("error"):
         st.caption(f"Daily cache unavailable ({dmeta['error']}).")
 
-    all_leagues_list = list(LEAGUE_CONFIG.keys())
-    fc0, fc1 = st.columns([1.8, 3.6])
+    all_leagues_list = [lg for lg in ["EPL", "La Liga", "Serie A", "Bundesliga", "Ligue 1"] if lg in LEAGUE_CONFIG]
+
+    # Initialize checkbox states for the Select Leagues dropdown popover
+    if "t1_lg_chk_all" not in st.session_state:
+        st.session_state["t1_lg_chk_all"] = True
+    for _lg_opt in all_leagues_list:
+        if f"t1_lg_chk_{_lg_opt}" not in st.session_state:
+            st.session_state[f"t1_lg_chk_{_lg_opt}"] = True
+
+    def _on_t1_select_all():
+        val = bool(st.session_state["t1_lg_chk_all"])
+        for _lg in all_leagues_list:
+            st.session_state[f"t1_lg_chk_{_lg}"] = val
+
+    def _on_t1_single_lg():
+        st.session_state["t1_lg_chk_all"] = all(
+            bool(st.session_state.get(f"t1_lg_chk_{_lg}", True)) for _lg in all_leagues_list
+        )
+
+    def _on_t1_reset_leagues():
+        st.session_state["t1_lg_chk_all"] = True
+        for _lg in all_leagues_list:
+            st.session_state[f"t1_lg_chk_{_lg}"] = True
+
+    cur_selected_preview = [lg for lg in all_leagues_list if st.session_state.get(f"t1_lg_chk_{lg}", True)]
+    if len(cur_selected_preview) == len(all_leagues_list):
+        lg_drop_label = f"Select Leagues: All ({len(all_leagues_list)}/{len(all_leagues_list)})"
+    elif len(cur_selected_preview) == 0:
+        lg_drop_label = f"Select Leagues: None (0/{len(all_leagues_list)})"
+    elif len(cur_selected_preview) <= 2:
+        lg_drop_label = f"Select Leagues: {', '.join(cur_selected_preview)}"
+    else:
+        lg_drop_label = f"Select Leagues: {len(cur_selected_preview)}/{len(all_leagues_list)} Selected"
+
+    fc0, fc1, fc2 = st.columns([1.8, 1.8, 2.8])
     with fc0:
         if st.button("🔄 Refresh Cache & HKJC Odds (0 credits)", type="primary", width="stretch"):
             _fetch_espn_live_board_cached.clear()
@@ -616,6 +649,14 @@ with tab_slate:
             _auto_hydrate_hkjc_odds(team_stats, custom_query=hkjc_gql_query, force=True)
             st.rerun()
     with fc1:
+        with st.popover(lg_drop_label, width="stretch"):
+            st.checkbox("Select All", key="t1_lg_chk_all", on_change=_on_t1_select_all)
+            st.divider()
+            for _lg_opt in all_leagues_list:
+                st.checkbox(_lg_opt, key=f"t1_lg_chk_{_lg_opt}", on_change=_on_t1_single_lg)
+            st.divider()
+            st.button("Reset", width="stretch", on_click=_on_t1_reset_leagues, key="t1_lg_reset_btn")
+    with fc2:
         tot_matched_hkjc = sum(st.session_state.get("hkjc_matched_by_league", {}).values())
         tot_hkjc_chl = len(st.session_state.get("hkjc_last_preview", []))
         rem_s = dmeta.get("credits_remaining") if (dmeta and not dmeta.get("error")) else None
@@ -625,12 +666,7 @@ with tab_slate:
             f"HKJC CHL: **{tot_matched_hkjc}** matched ({tot_hkjc_chl} live){rem_part}."
         )
 
-    selected_leagues = st.multiselect(
-        "Select Leagues (Multi-Select — Sorted by Kickoff Date & Time)",
-        all_leagues_list,
-        default=all_leagues_list,
-        key="t1_selected_leagues",
-    )
+    selected_leagues = [lg for lg in all_leagues_list if st.session_state.get(f"t1_lg_chk_{lg}", True)]
 
     if st.session_state["hkjc_fetch_status"]:
         lvl, msg = st.session_state["hkjc_fetch_status"]
