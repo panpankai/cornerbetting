@@ -21,16 +21,13 @@ from db import (
     update_bet,
 )
 from ht_ft import (
-    build_ht_context_flags,
     compute_empirical_2h_share,
     fetch_espn_match_ht_ft,
     fetch_espn_scoreboard_events,
     load_ht_ft_stats,
-    neutral_remaining_baseline,
-    neutral_team_remaining_baselines,
-    summarize_ht_game_states,
-    upsert_ht_hkjc_snapshot,
 )
+from ht_model import train_phase2_ht_bundle
+from ht_tabs import render_tab_ht_live, render_tab_ht_validation
 from model import (
     HKT_TZ,
     LEAGUE_CONFIG,
@@ -181,6 +178,40 @@ def _validation_slice_checkboxes(key_prefix: str) -> tuple[str | None, str]:
         return None, "None"
 
 
+def _ht_validation_slice_checkboxes(key_prefix: str) -> tuple[str | None, str]:
+    """
+    Two checkboxes for Tab 5 (Phase 2 HT Validation): Train (70%) and Holdout (30% Unseen).
+    If both are checked, returns ('combined', 'Combined (100% Train + Holdout)').
+    """
+    cc1, cc2, cc3 = st.columns([1.2, 1.5, 2.3])
+    with cc1:
+        show_trn = st.checkbox("Train (70%)", value=False, key=f"{key_prefix}_chk_trn")
+    with cc2:
+        show_ho = st.checkbox("Holdout (30% Unseen)", value=True, key=f"{key_prefix}_chk_ho")
+    with cc3:
+        if show_trn and show_ho:
+            st.caption("Showing: **Combined (100% Train + Holdout)**")
+            return "combined", "Combined (100% Train + Holdout)"
+        if show_trn:
+            st.caption("Showing: **Train (70%)**")
+            return "train", "Train (70%)"
+        if show_ho:
+            st.caption("Showing: **Holdout (30% Unseen)**")
+            return "holdout", "Holdout (30% Unseen)"
+        st.caption("Select at least one slice.")
+        return None, "None"
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def _load_ht_ft_stats_cached(limit: int = 2000) -> tuple[pd.DataFrame, str | None]:
+    return load_ht_ft_stats(limit=limit)
+
+
+@st.cache_data(ttl=90, show_spinner=False)
+def _fetch_espn_live_summary_cached(league_name: str, event_id: str, known_teams: tuple[str, ...]) -> dict | None:
+    return fetch_espn_match_ht_ft(league_name, event_id, known_teams=list(known_teams))
+
+
 def _is_upcoming_fixture(fx: dict, now_local, post_ko_grace_hours: float = 3.0) -> bool:
     """Keep upcoming fixtures AND recently kicked-off matches (within ~3h) so unfinished live matches stay visible."""
     ko_dt = pd.to_datetime(fx.get("kickoff_hkt"), errors="coerce")
@@ -215,6 +246,7 @@ def _fetch_espn_live_board_cached(league_name: str, ymds: tuple[str, ...]) -> li
                 "STATUS_CANCELED",
             )
             out.append({
+                "event_id": str(ev.get("id", "")),
                 "home": str((hc.get("team") or {}).get("displayName", "")).strip(),
                 "away": str((ac.get("team") or {}).get("displayName", "")).strip(),
                 "completed": completed,
@@ -480,6 +512,9 @@ if "ht_events" not in st.session_state:
 if "ht_active_rec" not in st.session_state:
     st.session_state["ht_active_rec"] = None
 
+if "ht_live_overrides" not in st.session_state:
+    st.session_state["ht_live_overrides"] = {}
+
 
 # ============================================================
 # Sidebar Controls
@@ -571,11 +606,12 @@ st.caption(
     f"Updated {bundle['updated_at']}"
 )
 
-tab_slate, tab_ht, tab_ledger, tab_diag = st.tabs([
+tab_slate, tab_ht_live, tab_ledger, tab_diag, tab_ht_val = st.tabs([
     "Upcoming Slate (+EV Scanner)",
-    "Live HT Tracker (Phase 2)",
+    "Live HT Scanner (Phase 2)",
     "Bet Ledger, Auto-Settle & Drivers",
-    "Model Validation",
+    "Model Validation (Pre-Match)",
+    "HT Model Validation (Phase 2)",
 ])
 
 
@@ -2343,604 +2379,80 @@ with tab_diag:
 
 
 # ============================================================
-# TAB 2: LIVE HALF-TIME (HT) TRACKER & PHASE 2 LOGGER
+# SHARED PHASE 2 HT/FT DATA & MODEL (FEEDS TAB 2 & TAB 5)
 # ============================================================
 
-with tab_ht:
-    st.subheader("Live Half-Time Tracker & Phase 2 Data Collector (0 API Credits)")
-    st.caption(
-        "Collects **HT/FT corner stats** via key-free **ESPN** + manual **real live HKJC odds** into the isolated "
-        "`match_ht_ft_stats` table. No live `+EV%` badges are shown until Phase 2 gates pass "
-        "(**300+** verified HT/FT stats rows for statistical tests; **100+** logged HKJC odds rows for live profitability)."
+df_ht, ht_err = _load_ht_ft_stats_cached(limit=2000)
+if ht_err or df_ht.empty:
+    verified_n = 0
+    hkjc_logged_n = 0
+    f_2h_global = 0.55
+    ht_bundle = {
+        "ready": False,
+        "reason": ht_err or "No HT/FT rows synced in Supabase yet.",
+        "anchored_n": 0,
+        "stat_gate_passed": False,
+    }
+else:
+    verified_n = int(df_ht.get("split_verified", pd.Series(False, index=df_ht.index)).fillna(False).astype(bool).sum())
+    hkjc_logged_n = int(df_ht.get("hkjc_logged", pd.Series(False, index=df_ht.index)).fillna(False).astype(bool).sum())
+    f_2h_global, _ = compute_empirical_2h_share(df_ht, league=None, min_rows=50)
+    _ht_max_dt = str(df_ht["match_date_utc"].max()) if "match_date_utc" in df_ht.columns else ""
+    ht_bundle = train_phase2_ht_bundle(df_ht, len(df_ht), _ht_max_dt)
+
+
+# ============================================================
+# TAB 2: LIVE HALF-TIME CORNER SCANNER (PHASE 2)
+# ============================================================
+
+with tab_ht_live:
+    render_tab_ht_live(
+        df_ht=df_ht,
+        ht_err=ht_err,
+        ht_bundle=ht_bundle,
+        verified_n=verified_n,
+        hkjc_logged_n=hkjc_logged_n,
+        f_2h_global=f_2h_global,
+        bundle=bundle,
+        model=model,
+        encoder=encoder,
+        team_stats=team_stats,
+        league_defaults=league_defaults,
+        use_prod_model=use_prod_model,
+        model_tag=model_tag,
+        flat_unit=flat_unit,
+        bankroll=bankroll,
+        sizing_mode=sizing_mode,
+        min_ev_threshold=min_ev_threshold,
+        hkjc_gql_query=hkjc_gql_query,
+        fetch_hkjc_chl_cached=_fetch_hkjc_chl_cached,
+        fetch_espn_live_board_cached=_fetch_espn_live_board_cached,
+        fetch_espn_live_summary_cached=_fetch_espn_live_summary_cached,
+        load_ht_ft_stats_cached=_load_ht_ft_stats_cached,
+        render_copyable_table=render_copyable_table,
+        num_fmt=_num_fmt,
     )
 
-    df_ht, ht_err = load_ht_ft_stats(limit=2000)
-    if ht_err:
-        st.warning(
-            f"Supabase `match_ht_ft_stats` not ready yet ({ht_err}). "
-            "Run `match_ht_ft_stats_schema.sql` in Supabase SQL Editor once to enable logging."
-        )
-        verified_n = 0
-        hkjc_logged_n = 0
-        f_2h_global, _ = 0.55, 0
-    else:
-        verified_n = int(df_ht.get("split_verified", pd.Series(False, index=df_ht.index)).fillna(False).astype(bool).sum()) if not df_ht.empty else 0
-        hkjc_logged_n = int(df_ht.get("hkjc_logged", pd.Series(False, index=df_ht.index)).fillna(False).astype(bool).sum()) if not df_ht.empty else 0
-        f_2h_global, _ = compute_empirical_2h_share(df_ht, league=None, min_rows=50)
 
-    g1, g2, g3 = st.columns(3)
-    g1.metric("Verified HT/FT Rows", f"{verified_n} / 300", f"{min(100, int(verified_n / 300 * 100))}% to Stat Gate")
-    g2.metric("Real HKJC Live Snapshots", f"{hkjc_logged_n} / 100", f"{min(100, int(hkjc_logged_n / 100 * 100))}% to ROI Gate")
-    g3.metric(
-        "2H Corner Share (Big Five)",
-        f"{f_2h_global * 100:.1f}%",
-        "Empirical" if verified_n >= 50 else "Default 55% (<50 rows)",
+# ============================================================
+# TAB 5: HT MODEL VALIDATION & DATA LAB (PHASE 2 — MIRRORS TAB 4)
+# ============================================================
+
+with tab_ht_val:
+    render_tab_ht_validation(
+        df_ht=df_ht,
+        ht_err=ht_err,
+        ht_bundle=ht_bundle,
+        verified_n=verified_n,
+        hkjc_logged_n=hkjc_logged_n,
+        f_2h_global=f_2h_global,
+        bundle=bundle,
+        model=model,
+        encoder=encoder,
+        team_stats=team_stats,
+        league_defaults=league_defaults,
+        load_ht_ft_stats_cached=_load_ht_ft_stats_cached,
+        ht_validation_slice_checkboxes=_ht_validation_slice_checkboxes,
+        render_copyable_table=render_copyable_table,
+        num_fmt=_num_fmt,
     )
-
-    # ------------------------------------------------------------
-    # 1-Click Live HKJC Corner Snapshot Board (Zero Manual Typing)
-    # ------------------------------------------------------------
-    st.markdown("---")
-    st.markdown("#### ⚡ 1-Click Live HKJC Corner Snapshot Board (0 API Credits)")
-    st.caption(
-        "Auto-fetches live in-play Big Five HKJC Corner Hi/Lo (`CHL`) odds, scores, and corners. "
-        "Tick **Save?** on any match (ideally at Half-Time) and click **Save Checked** — no typing needed."
-    )
-
-    lb1, lb2 = st.columns([1.8, 2.6])
-    with lb1:
-        if st.button("🔄 Refresh Live HKJC Board (0 credits)", type="primary", width="stretch", key="ht_hkjc_refresh_btn"):
-            _fetch_hkjc_chl_cached.clear()
-            st.rerun()
-    with lb2:
-        show_pre_hkjc = st.checkbox(
-            "Also show upcoming pre-match HKJC CHL rows (preview only)",
-            value=False,
-            key="ht_hkjc_show_pre",
-        )
-
-    def _resolve_hkjc_big5_league(hk_row: dict) -> str | None:
-        tc = str(hk_row.get("tourn_code") or "").strip().upper()
-        tn = str(hk_row.get("tournament") or "").strip().lower()
-        code_map = {
-            "EPL": "EPL",
-            "SFL": "La Liga", "LAL": "La Liga", "SPD": "La Liga",
-            "ISA": "Serie A",
-            "GSL": "Bundesliga", "BUN": "Bundesliga",
-            "FFL": "Ligue 1", "FL1": "Ligue 1",
-        }
-        if tc in code_map:
-            return code_map[tc]
-        if "english premier" in tn:
-            return "EPL"
-        if "spanish division 1" in tn or "la liga" in tn:
-            return "La Liga"
-        if "italian division 1" in tn or "serie a" in tn:
-            return "Serie A"
-        if "german division 1" in tn or "bundesliga" in tn:
-            return "Bundesliga"
-        if "french division 1" in tn or "ligue 1" in tn:
-            return "Ligue 1"
-        rh = str(hk_row.get("raw_home", "") or "")
-        ra = str(hk_row.get("raw_away", "") or "")
-        for lg_k, profs in team_stats.items():
-            known_k = list(profs.keys())
-            _, ok_h = normalize_team_name(rh, known_k)
-            _, ok_a = normalize_team_name(ra, known_k)
-            if ok_h and ok_a:
-                return lg_k
-        return None
-
-    live_hkjc_rows, live_hkjc_msg = _fetch_hkjc_chl_cached(hkjc_gql_query or "")
-    logged_hkjc_keys: set[str] = set()
-    synced_ft_keys: set[str] = set()
-    if not df_ht.empty and "match_key" in df_ht.columns:
-        if "hkjc_logged" in df_ht.columns:
-            logged_hkjc_keys = set(
-                df_ht.loc[df_ht["hkjc_logged"].fillna(False).astype(bool), "match_key"].astype(str).tolist()
-            )
-        if "ft_stats_synced" in df_ht.columns:
-            synced_ft_keys = set(
-                df_ht.loc[df_ht["ft_stats_synced"].fillna(False).astype(bool), "match_key"].astype(str).tolist()
-            )
-
-    board_display = []
-    board_payloads = []
-    now_utc_ts = pd.Timestamp.utcnow()
-    for hk_r in (live_hkjc_rows or []):
-        is_ip = bool(hk_r.get("is_inplay", False))
-        if not is_ip and not show_pre_hkjc:
-            continue
-        lg_m = _resolve_hkjc_big5_league(hk_r)
-        if not lg_m:
-            continue
-        known_lg = list(team_stats.get(lg_m, {}).keys())
-        h_n, _ = normalize_team_name(str(hk_r.get("raw_home", hk_r.get("home", ""))), known_lg)
-        a_n, _ = normalize_team_name(str(hk_r.get("raw_away", hk_r.get("away", ""))), known_lg)
-
-        ko_ts = pd.to_datetime(hk_r.get("kickoff_time"), utc=True, errors="coerce")
-        dt_utc_str = ko_ts.strftime("%Y-%m-%d") if pd.notna(ko_ts) else now_utc_ts.strftime("%Y-%m-%d")
-        mk_live = make_match_key(lg_m, dt_utc_str, h_n, a_n)
-
-        # Look up pre-match HC+AC anchors from loaded cache / daily_corner_scans
-        pm_tot = pm_h = pm_a = pm_sup = pm_kap = pm_ktm = pm_tg = pm_cln = None
-        anc_s = None
-        fx_cands = st.session_state.get("fixtures_by_league", {}).get(lg_m, [])
-        fx_m = next((f for f in fx_cands if f.get("home_team") == h_n and f.get("away_team") == a_n), None)
-        if fx_m:
-            try:
-                _tg, _sup = extract_tg_sup(
-                    [fx_m["odds_h"], fx_m["odds_d"], fx_m["odds_a"]],
-                    [fx_m["odds_o"], fx_m["odds_u"]],
-                    goal_line=fx_m.get("goal_line", 2.5),
-                )
-                _hf, _ha, _, _ = get_team_venue_stats(team_stats, league_defaults, lg_m, h_n, side="H")
-                _af, _aa, _, _ = get_team_venue_stats(team_stats, league_defaults, lg_m, a_n, side="A")
-                _hsf, _hsa = get_team_venue_shots(team_stats, league_defaults, lg_m, h_n, side="H")
-                _asf, _asa = get_team_venue_shots(team_stats, league_defaults, lg_m, a_n, side="A")
-                _pm = model.predict_fixture(
-                    encoder, lg_m, _tg, _sup, _hf, _ha, _af, _aa,
-                    home_shots_for=_hsf, home_shots_ag=_hsa, away_shots_for=_asf, away_shots_ag=_asa,
-                    league_defaults=league_defaults,
-                )
-                pm_tot = round(_pm["mu_total"], 2)
-                pm_h = round(_pm["mu_home"], 2)
-                pm_a = round(_pm["mu_away"], 2)
-                pm_sup = round(_sup, 2)
-                pm_kap = round(_pm["kappa"], 2)
-                pm_ktm = round(_pm.get("kappa_team", 12.0), 2)
-                pm_tg = round(_tg, 2)
-                anc_s = "daily_cache"
-            except Exception:
-                pass
-        if pm_tot is None:
-            for sc in st.session_state.get("daily_corner_scans", []):
-                if isinstance(sc, dict) and sc.get("home_team") == h_n and sc.get("away_team") == a_n:
-                    if sc.get("mu_total") is not None:
-                        pm_tot = round(float(sc["mu_total"]), 2)
-                        pm_h = round(float(sc["mu_home"]), 2) if sc.get("mu_home") is not None else None
-                        pm_a = round(float(sc["mu_away"]), 2) if sc.get("mu_away") is not None else None
-                        pm_sup = round(float(sc["sup"]), 2) if sc.get("sup") is not None else None
-                        pm_kap = round(float(sc["kappa"]), 2) if sc.get("kappa") is not None else None
-                        pm_ktm = round(float(sc["kappa_team"]), 2) if sc.get("kappa_team") is not None else None
-                        pm_tg = round(float(sc["tg"]), 2) if sc.get("tg") is not None else None
-                        anc_s = "daily_cache"
-                        bp = sc.get("best_play") or {}
-                        if bp.get("line") is not None:
-                            pm_cln = float(bp["line"])
-                    break
-
-        st_raw = str(hk_r.get("match_status") or "").upper()
-        if st_raw == "HALFTIME":
-            snap_per, est_min = "HALF_TIME", 45
-        elif st_raw == "FIRSTHALF":
-            snap_per = "FIRST_HALF"
-            est_min = int(np.clip((now_utc_ts - ko_ts).total_seconds() / 60.0, 1, 45)) if pd.notna(ko_ts) else 30
-        elif st_raw == "SECONDHALF":
-            snap_per = "SECOND_HALF"
-            est_min = int(np.clip((now_utc_ts - ko_ts).total_seconds() / 60.0 - 15.0, 46, 95)) if pd.notna(ko_ts) else 60
-        else:
-            snap_per, est_min = "PRE_MATCH", 0
-
-        rh_s, ra_s = hk_r.get("running_home_score"), hk_r.get("running_away_score")
-        rh_c, ra_c = hk_r.get("running_home_corners"), hk_r.get("running_away_corners")
-        rc_tot = hk_r.get("running_corners")
-        score_txt = f"{rh_s}-{ra_s}" if (rh_s is not None and ra_s is not None) else "—"
-        if rh_c is not None and ra_c is not None:
-            corn_txt = f"{int(rh_c)+int(ra_c)} ({rh_c}-{ra_c})"
-        elif rc_tot is not None:
-            corn_txt = str(rc_tot)
-        else:
-            corn_txt = "—"
-
-        is_saved = mk_live in logged_hkjc_keys
-        board_display.append({
-            "Save?": False,
-            "League": lg_m,
-            "Match": f"{h_n} vs {a_n}",
-            "Status": f"🔵 {st_raw}" if is_ip else "Pre-Match",
-            "Min": est_min,
-            "Score": score_txt,
-            "Corners": corn_txt,
-            "Pre μ": pm_tot if pm_tot is not None else np.nan,
-            "HKJC Line": float(hk_r["hkjc_line"]),
-            "HKJC Over": float(hk_r["hkjc_over"]) if hk_r.get("hkjc_over") else np.nan,
-            "HKJC Under": float(hk_r["hkjc_under"]) if hk_r.get("hkjc_under") else np.nan,
-            "Logged?": "✅ Saved" if is_saved else "—",
-        })
-        rec_save = {
-            "match_key": mk_live,
-            "league": lg_m,
-            "match_date_utc": dt_utc_str,
-            "home_team": h_n,
-            "away_team": a_n,
-            "match_period": st_raw or None,
-            "pre_match_mu": pm_tot,
-            "pre_match_mu_home": pm_h,
-            "pre_match_mu_away": pm_a,
-            "pre_match_sup": pm_sup,
-            "pre_match_kappa": pm_kap,
-            "pre_match_kappa_team": pm_ktm,
-            "pre_match_pinnacle_tg": pm_tg,
-            "pre_match_corner_line": pm_cln,
-            "anchor_source": anc_s,
-            "snapshot_period": snap_per,
-            "snapshot_minute": est_min,
-            "ht_hkjc_line": float(hk_r["hkjc_line"]),
-            "ht_hkjc_over": float(hk_r["hkjc_over"]) if hk_r.get("hkjc_over") else None,
-            "ht_hkjc_under": float(hk_r["hkjc_under"]) if hk_r.get("hkjc_under") else None,
-            "live_notes": f"1-click HKJC board ({st_raw or 'LIVE'})",
-        }
-        if st_raw in ("FIRSTHALF", "HALFTIME"):
-            if rh_s is not None and ra_s is not None:
-                rec_save["ht_home_goals"] = int(rh_s)
-                rec_save["ht_away_goals"] = int(ra_s)
-            if rh_c is not None and ra_c is not None:
-                rec_save["ht_home_corners"] = int(rh_c)
-                rec_save["ht_away_corners"] = int(ra_c)
-        board_payloads.append((mk_live, is_ip, rec_save))
-
-    if not board_display:
-        st.info(
-            "No Big Five matches are currently live in-play on HKJC (`CHL`). "
-            "During live games they appear here automatically for 1-click checkbox saving "
-            "(tick **Also show upcoming pre-match** above to preview upcoming HKJC lines)."
-        )
-    else:
-        df_board = pd.DataFrame(board_display)
-        ed_board = st.data_editor(
-            df_board,
-            width="stretch",
-            hide_index=True,
-            disabled=["League", "Match", "Status", "Score", "Corners", "Pre μ", "HKJC Line", "HKJC Over", "HKJC Under", "Logged?"],
-            column_config={
-                "Save?": st.column_config.CheckboxColumn("Save?", default=False),
-                "Min": st.column_config.NumberColumn("Min", min_value=0, max_value=110, step=1),
-                "Pre μ": st.column_config.NumberColumn("Pre μ", format="%.2f"),
-                "HKJC Line": st.column_config.NumberColumn("HKJC Line", format="%.1f"),
-                "HKJC Over": st.column_config.NumberColumn("HKJC Over", format="%.2f"),
-                "HKJC Under": st.column_config.NumberColumn("HKJC Under", format="%.2f"),
-            },
-            key=f"ht_hkjc_board_ed_{int(show_pre_hkjc)}",
-        )
-        sel_idx = ed_board.index[ed_board["Save?"].fillna(False).astype(bool)].tolist()
-        if st.button(
-            f"💾 Save Checked Live HKJC Snapshot(s) ({len(sel_idx)})",
-            type="primary",
-            width="stretch",
-            disabled=(len(sel_idx) == 0 or bool(ht_err)),
-            key="ht_hkjc_board_save_btn",
-        ):
-            ht_avail_cols = set(df_ht.columns.tolist()) if not df_ht.empty else None
-            saved_ok = 0
-            for idx_i in sel_idx:
-                mk_i, _, rec_i = board_payloads[idx_i]
-                rec_i = dict(rec_i)
-                ed_min = ed_board.loc[idx_i, "Min"]
-                if pd.notna(ed_min):
-                    rec_i["snapshot_minute"] = int(ed_min)
-                ok_s, msg_s = upsert_ht_hkjc_snapshot(
-                    rec_i,
-                    ft_already_synced=(mk_i in synced_ft_keys),
-                    available_cols=ht_avail_cols,
-                )
-                if ok_s:
-                    saved_ok += 1
-                else:
-                    st.error(msg_s)
-            if saved_ok > 0:
-                st.success(f"Saved {saved_ok} HKJC snapshot(s) directly to Supabase (`match_ht_ft_stats`).")
-                st.rerun()
-
-    st.markdown("---")
-    st.markdown("#### 🔎 Detailed ESPN HT Boxscore & Optional Team-Corner Logger")
-    hc1, hc2 = st.columns([1.4, 2.2])
-    with hc1:
-        ht_league = st.selectbox(
-            "ESPN Match League",
-            ["Bundesliga", "La Liga", "Serie A", "EPL", "Ligue 1"],
-            index=0,
-            key="ht_league_sel",
-        )
-    with hc2:
-        st.write("")
-        if st.button("Load Today / Yesterday Matches (ESPN, 0 credits)", type="primary", width="stretch", key="ht_load_btn"):
-            now_dt = now_hkt().date()
-            loaded_evs = []
-            seen_ids = set()
-            with st.spinner(f"Loading {ht_league} matches from ESPN..."):
-                for off in (0, -1, 1):
-                    ymd = (now_dt + pd.Timedelta(days=off)).strftime("%Y%m%d")
-                    for ev in fetch_espn_scoreboard_events(ht_league, ymd):
-                        eid = str(ev.get("id", ""))
-                        if not eid or eid in seen_ids:
-                            continue
-                        seen_ids.add(eid)
-                        comp = (ev.get("competitions") or [{}])[0]
-                        st_type = (comp.get("status") or {}).get("type") or {}
-                        comps = comp.get("competitors") or []
-                        hc = next((c for c in comps if c.get("homeAway") == "home"), {})
-                        ac = next((c for c in comps if c.get("homeAway") == "away"), {})
-                        h_nm = (hc.get("team") or {}).get("displayName", "Home")
-                        a_nm = (ac.get("team") or {}).get("displayName", "Away")
-                        detail = st_type.get("shortDetail") or st_type.get("name") or ""
-                        loaded_evs.append({
-                            "event_id": eid,
-                            "league": ht_league,
-                            "home_disp": h_nm,
-                            "away_disp": a_nm,
-                            "label": f"[{detail}] {h_nm} vs {a_nm} ({str(ev.get('date',''))[:10]})",
-                        })
-            st.session_state["ht_events"] = loaded_evs
-            st.session_state["ht_active_rec"] = None
-            if not loaded_evs:
-                st.info(f"No {ht_league} matches found around today on ESPN.")
-
-    ht_events = [e for e in st.session_state.get("ht_events", []) if e.get("league") == ht_league]
-    if ht_events:
-        sel_label = st.selectbox(
-            "Select Match",
-            [e["label"] for e in ht_events],
-            key="ht_match_sel",
-        )
-        sel_ev = next(e for e in ht_events if e["label"] == sel_label)
-
-        if st.button("Refresh Live Stats (ESPN, 0 credits)", width="stretch", key="ht_refresh_btn"):
-            known_tm = list(team_stats.get(ht_league, {}).keys())
-            with st.spinner("Fetching ESPN live boxscore & commentary splits..."):
-                rec = fetch_espn_match_ht_ft(ht_league, sel_ev["event_id"], known_teams=known_tm)
-            if rec:
-                st.session_state["ht_active_rec"] = rec
-            else:
-                st.error("Could not fetch ESPN summary for this match right now.")
-
-    active_rec = st.session_state.get("ht_active_rec")
-    if active_rec and active_rec.get("league") == ht_league:
-        h_tm, a_tm = active_rec["home_team"], active_rec["away_team"]
-        # Attach pre-match anchor from loaded cache if available, otherwise compute from team stats + default odds
-        cached_fx_list = st.session_state.get("fixtures_by_league", {}).get(ht_league, [])
-        fx_hit = next(
-            (fx for fx in cached_fx_list if fx.get("home_team") == h_tm and fx.get("away_team") == a_tm),
-            None,
-        )
-        pre_mu = pre_mu_h = pre_mu_a = pre_sup = pre_kap = pre_kap_tm = pre_tg = pre_corner_line = None
-        anchor_src = None
-        if fx_hit:
-            pre_tg, pre_sup = extract_tg_sup(
-                [fx_hit["odds_h"], fx_hit["odds_d"], fx_hit["odds_a"]],
-                [fx_hit["odds_o"], fx_hit["odds_u"]],
-                goal_line=fx_hit["goal_line"],
-            )
-            hf, ha, _, _ = get_team_venue_stats(team_stats, league_defaults, ht_league, h_tm, side="H")
-            af, aa, _, _ = get_team_venue_stats(team_stats, league_defaults, ht_league, a_tm, side="A")
-            hsf, hsa = get_team_venue_shots(team_stats, league_defaults, ht_league, h_tm, side="H")
-            asf, asa = get_team_venue_shots(team_stats, league_defaults, ht_league, a_tm, side="A")
-            pm = model.predict_fixture(
-                encoder, ht_league, pre_tg, pre_sup, hf, ha, af, aa,
-                home_shots_for=hsf, home_shots_ag=hsa, away_shots_for=asf, away_shots_ag=asa,
-                league_defaults=league_defaults,
-            )
-            pre_mu = round(pm["mu_total"], 2)
-            pre_mu_h = round(pm["mu_home"], 2)
-            pre_mu_a = round(pm["mu_away"], 2)
-            pre_sup = round(pre_sup, 2)
-            pre_kap = round(pm["kappa"], 2)
-            pre_kap_tm = round(pm.get("kappa_team", 12.0), 2)
-            pre_tg = round(pre_tg, 2)
-            anchor_src = "daily_cache"
-            for sc in st.session_state.get("daily_corner_scans", []):
-                if isinstance(sc, dict) and sc.get("home_team") == h_tm and sc.get("away_team") == a_tm:
-                    bp = sc.get("best_play") or {}
-                    if bp.get("line") is not None:
-                        pre_corner_line = float(bp["line"])
-                    break
-        else:
-            # Fallback to daily_corner_scans if kickoff already passed and fixture rotated out
-            for sc in st.session_state.get("daily_corner_scans", []):
-                if isinstance(sc, dict) and sc.get("home_team") == h_tm and sc.get("away_team") == a_tm:
-                    if sc.get("mu_total") is not None:
-                        pre_mu = round(float(sc["mu_total"]), 2)
-                        pre_mu_h = round(float(sc["mu_home"]), 2) if sc.get("mu_home") is not None else None
-                        pre_mu_a = round(float(sc["mu_away"]), 2) if sc.get("mu_away") is not None else None
-                        pre_sup = round(float(sc["sup"]), 2) if sc.get("sup") is not None else None
-                        pre_kap = round(float(sc["kappa"]), 2) if sc.get("kappa") is not None else None
-                        pre_kap_tm = round(float(sc["kappa_team"]), 2) if sc.get("kappa_team") is not None else None
-                        pre_tg = round(float(sc["tg"]), 2) if sc.get("tg") is not None else None
-                        anchor_src = "daily_cache"
-                        bp = sc.get("best_play") or {}
-                        if bp.get("line") is not None:
-                            pre_corner_line = float(bp["line"])
-                    break
-
-        st.markdown(f"#### {h_tm} vs {a_tm} — `{active_rec.get('_clock_detail', '')}`")
-        m1, m2, m3, m4, m5 = st.columns(5)
-        m1.metric("Score (Live / FT)", f"{active_rec.get('_live_h_goals', '—')} - {active_rec.get('_live_a_goals', '—')}", f"HT: {active_rec.get('ht_home_goals', '—')}-{active_rec.get('ht_away_goals', '—')}")
-        m2.metric("1H Corners", f"{active_rec.get('ht_home_corners', '—')} - {active_rec.get('ht_away_corners', '—')}", f"Live/FT: {active_rec.get('_live_h_corners', '—')}-{active_rec.get('_live_a_corners', '—')}")
-        m3.metric("1H Blocked Shots", f"{active_rec.get('ht_blocked_h', '—')} - {active_rec.get('ht_blocked_a', '—')}", f"Saves: {active_rec.get('ht_saves_h', '—')}-{active_rec.get('ht_saves_a', '—')}")
-        m4.metric("1H Red Cards", f"{active_rec.get('ht_home_red', 0) or 0} - {active_rec.get('ht_away_red', 0) or 0}", f"1st Red: {active_rec.get('first_red_card_minute') or '—'}'")
-        m5.metric("Pre-Match Anchor", f"μ {pre_mu:.2f}" if pre_mu is not None else "No Cache", f"SUP {pre_sup:+.2f}" if pre_sup is not None else "Optional manual below")
-
-        # Plain-English Context Flags
-        for fl in build_ht_context_flags(active_rec, pre_sup, pre_mu):
-            st.write(f"- {fl}")
-
-        # Neutral Remaining-Time Baseline (aligned with HKJC Full-Time Match Total Corner lines)
-        ht_lg_info = bundle["league_info"].get(ht_league, {})
-        f_2h_lg, _ = compute_empirical_2h_share(df_ht, league=ht_league, min_rows=50) if not df_ht.empty else (0.55, 0)
-        mu_for_base = pre_mu if pre_mu is not None else float(ht_lg_info.get("prod_mu", 9.8))
-        kap_for_base = pre_kap if pre_kap is not None else float(ht_lg_info.get("prod_kappa", 55.0))
-        ht_hc_val = active_rec.get("ht_home_corners")
-        ht_ac_val = active_rec.get("ht_away_corners")
-        c_1h_known = (
-            int(ht_hc_val) + int(ht_ac_val)
-            if (ht_hc_val is not None and ht_ac_val is not None)
-            else None
-        )
-        neutral = neutral_remaining_baseline(
-            mu_for_base, kap_for_base, f_2h=f_2h_lg, ht_total_corners=c_1h_known
-        )
-        if neutral["expected_ft_total"] is not None:
-            st.caption(
-                f"**Neutral HT → FT Match Total Baseline (compare directly vs. HKJC Live CHL):** "
-                f"Exp FT Total = **{neutral['expected_ft_total']:.2f}** "
-                f"(1H actual **{c_1h_known}** + λ_2H **{neutral['lambda_rem']:.2f}** from μ_pre {mu_for_base:.2f} × "
-                f"{f_2h_lg*100:.1f}% 2H share, κ_2H = {neutral['kappa_rem']:.1f})"
-            )
-            ht_ladder_fmt = {
-                "FT Match Line": _num_fmt(1),
-                "2H Needed": _num_fmt(1),
-                "P(Over) %": _num_fmt(1, suffix="%"),
-                "Fair Over": _num_fmt(2),
-                "P(Under) %": _num_fmt(1, suffix="%"),
-                "Fair Under": _num_fmt(2),
-            }
-            default_hk_line = float(np.clip(math.floor(neutral["expected_ft_total"]) + 0.5, 3.5, 20.5))
-        else:
-            st.caption(
-                f"**Neutral 2H Baseline (no live adjustment):** λ_2H = **{neutral['lambda_rem']:.2f}** "
-                f"(μ_pre {mu_for_base:.2f} × {f_2h_lg*100:.1f}% 2H share, κ_2H = {neutral['kappa_rem']:.1f})"
-            )
-            ht_ladder_fmt = {
-                "Line": _num_fmt(1),
-                "P(Over) %": _num_fmt(1, suffix="%"),
-                "Fair Over": _num_fmt(2),
-                "P(Under) %": _num_fmt(1, suffix="%"),
-                "Fair Under": _num_fmt(2),
-            }
-            default_hk_line = 9.5
-        render_copyable_table(neutral["ladder"], formatters=ht_ladder_fmt)
-
-        if pre_mu_h is not None and pre_mu_a is not None:
-            kap_tm_use = pre_kap_tm if pre_kap_tm is not None else float(ht_lg_info.get("prod_team_kappa", 12.0))
-            tm_neutral_df = neutral_team_remaining_baselines(
-                h_tm,
-                a_tm,
-                pre_mu_h,
-                pre_mu_a,
-                kap_tm_use,
-                f_2h=f_2h_lg,
-                ht_home_corners=ht_hc_val,
-                ht_away_corners=ht_ac_val,
-            )
-            st.caption(
-                f"**Calibrated Team-Corner Neutral Baseline (HC+AC Model, κ_team = {kap_tm_use:.1f}):** "
-                "Reference for optional HKJC Team Corner Hi/Lo snapshots below."
-            )
-            render_copyable_table(
-                tm_neutral_df,
-                formatters={
-                    "Pre μ": _num_fmt(2),
-                    "2H Exp (λ_2H)": _num_fmt(2),
-                    "FT Neutral Exp": _num_fmt(2),
-                    "Ref Line": _num_fmt(1),
-                    "P(Over) %": _num_fmt(1, suffix="%"),
-                    "Fair Over": _num_fmt(2),
-                    "Fair Under": _num_fmt(2),
-                },
-            )
-
-        st.markdown("#### Log Real Live HKJC Odds (Manual Snapshot)")
-        k1, k2, k3, k4, k5 = st.columns(5)
-        with k1:
-            snap_period = st.selectbox("Period", ["HALF_TIME", "FIRST_HALF", "SECOND_HALF"], key="ht_snap_period")
-        with k2:
-            snap_min = st.number_input("Minute", 0, 105, 45, 1, key="ht_snap_min")
-        with k3:
-            hk_line = st.number_input("Match Corner Line", 3.5, 20.5, default_hk_line, 0.5, key="ht_hk_line")
-        with k4:
-            hk_over = st.number_input("HKJC Over", 1.01, 15.0, 1.85, 0.01, key="ht_hk_over")
-        with k5:
-            hk_under = st.number_input("HKJC Under", 1.01, 15.0, 1.85, 0.01, key="ht_hk_under")
-
-        with st.expander("Optional: Team Corner Live Lines (Recommended — Highest Trailing-Favorite Signal)"):
-            t1, t2, t3, t4, t5, t6 = st.columns(6)
-            ht_h_ln = t1.number_input("Home Line", 0.0, 15.0, 0.0, 0.5, key="ht_h_ln")
-            ht_h_o = t2.number_input("Home Over", 0.0, 15.0, 0.0, 0.01, key="ht_h_o")
-            ht_h_u = t3.number_input("Home Under", 0.0, 15.0, 0.0, 0.01, key="ht_h_u")
-            ht_a_ln = t4.number_input("Away Line", 0.0, 15.0, 0.0, 0.5, key="ht_a_ln")
-            ht_a_o = t5.number_input("Away Over", 0.0, 15.0, 0.0, 0.01, key="ht_a_o")
-            ht_a_u = t6.number_input("Away Under", 0.0, 15.0, 0.0, 0.01, key="ht_a_u")
-
-        live_note = st.text_input("Optional Live Notes (e.g. heavy rain, dominant wingers, chasing must-win)", key="ht_live_note")
-
-        if st.button("Log HT Snapshot to Supabase", type="primary", width="stretch", disabled=bool(ht_err), key="ht_log_btn"):
-            save_rec = dict(active_rec)
-            save_rec.update({
-                "pre_match_mu": pre_mu,
-                "pre_match_mu_home": pre_mu_h,
-                "pre_match_mu_away": pre_mu_a,
-                "pre_match_sup": pre_sup,
-                "pre_match_kappa": pre_kap,
-                "pre_match_kappa_team": pre_kap_tm,
-                "pre_match_pinnacle_tg": pre_tg,
-                "pre_match_corner_line": pre_corner_line,
-                "anchor_source": anchor_src,
-                "snapshot_period": snap_period,
-                "snapshot_minute": int(snap_min),
-                "ht_hkjc_line": float(hk_line),
-                "ht_hkjc_over": float(hk_over),
-                "ht_hkjc_under": float(hk_under),
-                "ht_home_corner_line": float(ht_h_ln) if ht_h_ln > 0 else None,
-                "ht_home_over": float(ht_h_o) if ht_h_o > 1.0 else None,
-                "ht_home_under": float(ht_h_u) if ht_h_u > 1.0 else None,
-                "ht_away_corner_line": float(ht_a_ln) if ht_a_ln > 0 else None,
-                "ht_away_over": float(ht_a_o) if ht_a_o > 1.0 else None,
-                "ht_away_under": float(ht_a_u) if ht_a_u > 1.0 else None,
-                "live_notes": live_note.strip() or None,
-            })
-            ft_already = False
-            if not df_ht.empty and "match_key" in df_ht.columns:
-                hit = df_ht[df_ht["match_key"] == save_rec["match_key"]]
-                if not hit.empty:
-                    ft_already = bool(hit["ft_stats_synced"].iloc[0])
-            ht_avail_cols = set(df_ht.columns.tolist()) if not df_ht.empty else None
-            ok_log, msg_log = upsert_ht_hkjc_snapshot(
-                save_rec, ft_already_synced=ft_already, available_cols=ht_avail_cols
-            )
-            if ok_log:
-                st.success(msg_log)
-                st.rerun()
-            else:
-                st.error(msg_log)
-
-    if not df_ht.empty:
-        st.markdown("---")
-        f_2h_all, _ = compute_empirical_2h_share(df_ht, league=None, min_rows=50)
-        ht_diag_df = summarize_ht_game_states(df_ht, f_2h=f_2h_all)
-        if not ht_diag_df.empty:
-            st.markdown("#### Empirical HT Game-State Breakdown (Stacked Team-Halves — Diagnostic Only)")
-            st.caption(
-                f"Stacks every verified match into 2 team-halves (Home & Away) using global 2H share **{f_2h_all*100:.1f}%**. "
-                "Read-only tracker for the Phase 2 team-level 2H model (no live +EV badges until 300+ verified matches & 100+ HKJC snapshots)."
-            )
-            render_copyable_table(
-                ht_diag_df,
-                formatters={
-                    "Avg 1H Corners": _num_fmt(2),
-                    "Actual 2H Corners": _num_fmt(2),
-                    "Pre-Match 2H Exp": _num_fmt(2),
-                    "Lift vs Neutral %": _num_fmt(1, suffix="%", signed=True),
-                },
-            )
-
-        st.markdown("#### Recent `match_ht_ft_stats` Rows (Copyable)")
-        show_cols = [
-            c for c in [
-                "match_date_utc", "league", "home_team", "away_team",
-                "ht_home_goals", "ht_away_goals", "ht_home_corners", "ht_away_corners",
-                "ft_home_corners", "ft_away_corners", "second_half_corners", "split_verified",
-                "first_goal_minute", "first_red_card_minute", "snapshot_minute",
-                "ht_hkjc_line", "ht_hkjc_over", "ht_hkjc_under",
-                "pre_match_mu", "pre_match_mu_home", "pre_match_mu_away", "pre_match_sup",
-                "ft_stats_synced", "hkjc_logged",
-            ] if c in df_ht.columns
-        ]
-        render_copyable_table(
-            df_ht[show_cols].head(40),
-            formatters={
-                "pre_match_mu": _num_fmt(2),
-                "pre_match_mu_home": _num_fmt(2),
-                "pre_match_mu_away": _num_fmt(2),
-                "pre_match_sup": _num_fmt(2, signed=True),
-            },
-        )
