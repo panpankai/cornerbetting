@@ -621,13 +621,6 @@ with tab_slate:
     elif dmeta and dmeta.get("error"):
         st.caption(f"Daily cache unavailable ({dmeta['error']}). You can still fetch fixtures live below.")
 
-    if lg_quality.get("tier") == "amber":
-        st.warning(
-            f"**{selected_league} Calibration Note ({lg_quality.get('badge', 'Watch Bias')}):** "
-            f"Historical Over 9.5 actual-vs-predicted gap was `{lg_quality.get('gap95_pct', 0.0):+.1f}%`. "
-            "High-conviction Overs have performed well, whereas Under plays warrant extra scrutiny."
-        )
-
     with st.expander(
         f"📊 {selected_league} Win Rates Across Corner Levels (Big / Small — W/N % | Break-Even Odds)",
         expanded=False,
