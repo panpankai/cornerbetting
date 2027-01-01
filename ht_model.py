@@ -772,6 +772,39 @@ def train_phase2_ht_bundle(df_ht: pd.DataFrame, row_count: int, max_date: str) -
 # 5. Live Half-Time & In-Play Corner Pricing (Used in Tab 2)
 # ============================================================
 
+def normalize_hkjc_live_status(raw_status: str | None) -> str:
+    """
+    Map raw HKJC / ESPN match status strings into canonical phases:
+      'PRE_MATCH', 'FIRSTHALF', 'HALFTIME', 'SECONDHALF', or 'FINISHED'.
+    Critically handles HKJC's real Half-Time status ('FIRSTHALFCOMPLETED') and FT ('SECONDHALFCOMPLETED').
+    """
+    s = str(raw_status or "").strip().upper().replace("-", "_").replace(" ", "_")
+    if not s or s in ("PREEVENT", "PRE_MATCH", "PRE", "SCHEDULED", "NOTSTARTED"):
+        return "PRE_MATCH"
+    if s in ("FIRSTHALFCOMPLETED", "HALFTIME", "HALF_TIME", "HT", "STATUS_HALFTIME", "INTERMISSION", "BREAK"):
+        return "HALFTIME"
+    if s in ("FIRSTHALF", "FIRST_HALF", "1H", "STATUS_FIRST_HALF", "FIRSTHALFSTARTED"):
+        return "FIRSTHALF"
+    if s in ("SECONDHALF", "SECOND_HALF", "2H", "STATUS_SECOND_HALF", "SECONDHALFSTARTED"):
+        return "SECONDHALF"
+    if s in (
+        "SECONDHALFCOMPLETED", "FULLTIME", "FULL_TIME", "FT", "FINISHED",
+        "MATCHENDED", "MATCH_ENDED", "RESULT", "FINAL",
+        "STATUS_FULL_TIME", "STATUS_FINAL_AET", "STATUS_FINAL_PEN",
+        "EXTRATIME", "PENALTY", "CANCELLED", "CANCELED", "POSTPONED", "ABANDONED",
+    ):
+        return "FINISHED"
+    if ("FIRST" in s and "COMPLET" in s) or ("HALF" in s and "TIME" in s):
+        return "HALFTIME"
+    if "SECOND" in s and "COMPLET" in s:
+        return "FINISHED"
+    if "SECOND" in s:
+        return "SECONDHALF"
+    if "FIRST" in s:
+        return "FIRSTHALF"
+    return "PRE_MATCH"
+
+
 def _format_ht_state_summary(
     hg: int,
     ag: int,
@@ -838,8 +871,11 @@ def price_live_ht_fixture(
     s_2h = float(p2_model.s_2h_) if p2_model is not None else float(ht_bundle.get("prod_s_2h", DEFAULT_EMPIRICAL_2H_SHARE))
     s_1h = max(0.25, 1.0 - s_2h)
 
-    st_up = str(match_status or "").strip().upper()
-    if curr_home_corners is not None and curr_away_corners is not None:
+    st_up = normalize_hkjc_live_status(match_status)
+    if st_up == "PRE_MATCH":
+        # Never add live corners onto a full 90-min pre-match expectation
+        c_curr = 0
+    elif curr_home_corners is not None and curr_away_corners is not None:
         c_curr = max(0, int(curr_home_corners) + int(curr_away_corners))
     elif curr_total_corners is not None:
         c_curr = max(0, int(curr_total_corners))

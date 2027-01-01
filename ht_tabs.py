@@ -22,6 +22,7 @@ from ht_ft import (
 from ht_model import (
     build_ht_corner_level_tables,
     evaluate_real_hkjc_ht_roi,
+    normalize_hkjc_live_status,
     price_live_ht_fixture,
 )
 from model import (
@@ -38,27 +39,41 @@ from model import (
 
 
 def _resolve_hkjc_big5_league(hk_row: dict, team_stats: dict) -> str | None:
+    """
+    Strictly classify HKJC matches into Big Five top-flight leagues only.
+    Never falls back to historical team_stats when HKJC explicitly provides a non-Big-Five
+    tournament code/name (e.g. ED1 English Championship, SF2, FF2, Cups).
+    """
     tc = str(hk_row.get("tourn_code") or "").strip().upper()
     tn = str(hk_row.get("tournament") or "").strip().lower()
     code_map = {
         "EPL": "EPL",
         "SFL": "La Liga", "LAL": "La Liga", "SPD": "La Liga",
         "ISA": "Serie A",
-        "GSL": "Bundesliga", "BUN": "Bundesliga",
+        "GSL": "Bundesliga", "GD1": "Bundesliga", "BUN": "Bundesliga",
         "FFL": "Ligue 1", "FL1": "Ligue 1",
     }
     if tc in code_map:
         return code_map[tc]
-    if "english premier" in tn:
-        return "EPL"
-    if "spanish division 1" in tn or "la liga" in tn:
-        return "La Liga"
-    if "italian division 1" in tn or "serie a" in tn:
-        return "Serie A"
-    if "german division 1" in tn or "bundesliga" in tn:
-        return "Bundesliga"
-    if "french division 1" in tn or "ligue 1" in tn:
-        return "Ligue 1"
+
+    # Reject explicit 2nd-tier / cup / youth / women competitions immediately
+    non_top_tokens = ("division 2", "2.", "championship", "league 1", "league 2", "cup", "trophy", "women", "u21", "u19", "youth")
+    if tn and not any(tok in tn for tok in non_top_tokens):
+        if "english premier" in tn:
+            return "EPL"
+        if "spanish division 1" in tn or "la liga" in tn:
+            return "La Liga"
+        if "italian division 1" in tn or "serie a" in tn:
+            return "Serie A"
+        if "german division 1" in tn or "bundesliga" in tn:
+            return "Bundesliga"
+        if "french division 1" in tn or "ligue 1" in tn:
+            return "Ligue 1"
+
+    # If HKJC gave any tournament code or name and it didn't match Big Five top flight, stop here!
+    if tc or tn:
+        return None
+
     rh = str(hk_row.get("raw_home", "") or "")
     ra = str(hk_row.get("raw_away", "") or "")
     for lg_k, profs in team_stats.items():
@@ -268,9 +283,10 @@ def render_tab_ht_live(
     big5_pre_cnt = 0
     for _r in (live_hkjc_rows or []):
         if _resolve_hkjc_big5_league(_r, team_stats):
-            if _r.get("is_inplay"):
+            _st_n = normalize_hkjc_live_status(_r.get("match_status"))
+            if _st_n in ("FIRSTHALF", "HALFTIME", "SECONDHALF"):
                 big5_live_cnt += 1
-            else:
+            elif _st_n == "PRE_MATCH":
                 big5_pre_cnt += 1
 
     rc0, rc1 = st.columns([2.0, 3.6])
@@ -331,7 +347,7 @@ def render_tab_ht_live(
     )
     live_leagues_active = set()
     for hk_r in (live_hkjc_rows or []):
-        if hk_r.get("is_inplay"):
+        if normalize_hkjc_live_status(hk_r.get("match_status")) in ("FIRSTHALF", "HALFTIME", "SECONDHALF"):
             lg_x = _resolve_hkjc_big5_league(hk_r, team_stats)
             if lg_x and lg_x in selected_leagues:
                 live_leagues_active.add(lg_x)
@@ -348,7 +364,10 @@ def render_tab_ht_live(
     status_rank_map = {"HALFTIME": 0, "SECONDHALF": 1, "FIRSTHALF": 2, "PRE_MATCH": 3}
 
     for hk_r in (live_hkjc_rows or []):
-        is_ip = bool(hk_r.get("is_inplay", False))
+        st_norm = normalize_hkjc_live_status(hk_r.get("match_status"))
+        if st_norm == "FINISHED":
+            continue
+        is_ip = st_norm in ("FIRSTHALF", "HALFTIME", "SECONDHALF")
         if not is_ip and not show_pre_preview:
             continue
         lg_m = _resolve_hkjc_big5_league(hk_r, team_stats)
@@ -376,10 +395,8 @@ def render_tab_ht_live(
             daily_corner_scans=st.session_state.get("daily_corner_scans", []),
         )
 
-        # Base HKJC live state
-        st_raw = str(hk_r.get("match_status") or "").upper()
-        if not is_ip:
-            st_raw = "PRE_MATCH"
+        # Base HKJC live state (handles HKJC's real 'FIRSTHALFCOMPLETED' -> 'HALFTIME')
+        st_raw = st_norm
         if st_raw == "HALFTIME":
             snap_per, est_min = "HALF_TIME", 45
         elif st_raw == "FIRSTHALF":

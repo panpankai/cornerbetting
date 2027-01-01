@@ -38,10 +38,30 @@ BIG5_CODE_MAP = {
     "SPD": "La Liga",
     "ISA": "Serie A",
     "GSL": "Bundesliga",
+    "GD1": "Bundesliga",
     "BUN": "Bundesliga",
     "FFL": "Ligue 1",
     "FL1": "Ligue 1",
 }
+
+
+def _normalize_hkjc_status(raw_status: str | None) -> str:
+    s = str(raw_status or "").strip().upper().replace("-", "_").replace(" ", "_")
+    if not s or s in ("PREEVENT", "PRE_MATCH", "PRE", "SCHEDULED", "NOTSTARTED"):
+        return "PRE_MATCH"
+    if s in ("FIRSTHALFCOMPLETED", "HALFTIME", "HALF_TIME", "HT", "STATUS_HALFTIME", "INTERMISSION", "BREAK"):
+        return "HALFTIME"
+    if s in ("FIRSTHALF", "FIRST_HALF", "1H", "STATUS_FIRST_HALF", "FIRSTHALFSTARTED"):
+        return "FIRSTHALF"
+    if s in ("SECONDHALF", "SECOND_HALF", "2H", "STATUS_SECOND_HALF", "SECONDHALFSTARTED"):
+        return "SECONDHALF"
+    if s in ("SECONDHALFCOMPLETED", "FULLTIME", "FULL_TIME", "FT", "FINISHED", "MATCHENDED", "RESULT", "FINAL"):
+        return "FINISHED"
+    if ("FIRST" in s and "COMPLET" in s) or ("HALF" in s and "TIME" in s):
+        return "HALFTIME"
+    if "SECOND" in s and "COMPLET" in s:
+        return "FINISHED"
+    return "PRE_MATCH"
 
 
 def _load_constants_from_model() -> tuple[str, str, str, dict[str, str]]:
@@ -186,16 +206,23 @@ def _resolve_big5_league(match_obj: dict, known_by_lg: dict[str, list[str]], ali
     tn = str(tourn_obj.get("name_en") or "").strip().lower()
     if tc in BIG5_CODE_MAP:
         return BIG5_CODE_MAP[tc]
-    if "english premier" in tn:
-        return "EPL"
-    if "spanish division 1" in tn or "la liga" in tn:
-        return "La Liga"
-    if "italian division 1" in tn or "serie a" in tn:
-        return "Serie A"
-    if "german division 1" in tn or "bundesliga" in tn:
-        return "Bundesliga"
-    if "french division 1" in tn or "ligue 1" in tn:
-        return "Ligue 1"
+
+    non_top_tokens = ("division 2", "2.", "championship", "league 1", "league 2", "cup", "trophy", "women", "u21", "u19", "youth")
+    if tn and not any(tok in tn for tok in non_top_tokens):
+        if "english premier" in tn:
+            return "EPL"
+        if "spanish division 1" in tn or "la liga" in tn:
+            return "La Liga"
+        if "italian division 1" in tn or "serie a" in tn:
+            return "Serie A"
+        if "german division 1" in tn or "bundesliga" in tn:
+            return "Bundesliga"
+        if "french division 1" in tn or "ligue 1" in tn:
+            return "Ligue 1"
+
+    # Never misclassify an explicit non-Big-Five competition (e.g. ED1 Championship, SF2, FF2, Cups)
+    if tc or tn:
+        return None
 
     raw_h = str((match_obj.get("homeTeam") or {}).get("name_en", "")).strip()
     raw_a = str((match_obj.get("awayTeam") or {}).get("name_en", "")).strip()
@@ -453,10 +480,10 @@ def main() -> int:
         lg_m = _resolve_big5_league(m, known_by_lg, aliases)
         if not lg_m or lg_m not in target_leagues:
             continue
-        st_up = str(m.get("status") or "").strip().upper()
-        if st_up != "PREEVENT":
+        st_norm = _normalize_hkjc_status(m.get("status"))
+        if st_norm in ("FIRSTHALF", "HALFTIME", "SECONDHALF"):
             big5_inplay += 1
-        if st_up == "HALFTIME":
+        if st_norm == "HALFTIME":
             ht_targets.append((lg_m, m))
 
     print(
