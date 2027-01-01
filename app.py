@@ -486,7 +486,6 @@ if "ht_active_rec" not in st.session_state:
 # ============================================================
 
 st.sidebar.title("Corner Edge Engine")
-selected_league = st.sidebar.selectbox("Select League", list(LEAGUE_CONFIG.keys()))
 
 st.sidebar.subheader("Live Prediction Engine")
 model_mode = st.sidebar.radio(
@@ -556,23 +555,12 @@ model = bundle["prod_model"] if use_prod_model else val_model
 encoder = bundle["prod_encoder"] if use_prod_model else val_encoder
 team_stats = bundle["team_stats"]
 league_defaults = bundle["league_defaults"]
-lg_info = bundle["league_info"].get(selected_league, {})
-lg_quality = bundle["league_quality"].get(selected_league, {})
 prod_meta = bundle["prod_meta"]
 
 # Auto-load live HKJC Corner Hi/Lo odds across all cached leagues on page open (0 API credits)
 _auto_hydrate_hkjc_odds(team_stats, custom_query=hkjc_gql_query, force=False)
 
-# True model-predicted dispersion κ̂ (alongside raw encoder κ) for the selected league
-lg_fb = league_defaults.get(selected_league, {"home_for": 5.4, "home_ag": 4.4, "away_for": 4.4, "away_ag": 5.4})
-rep_pred = model.predict_fixture(
-    encoder, selected_league, 2.75, 0.50,
-    lg_fb["home_for"], lg_fb["home_ag"], lg_fb["away_for"], lg_fb["away_ag"],
-    league_defaults=league_defaults,
-)
-active_pred_kappa = rep_pred["kappa"]
-
-st.title(f"Corner Edge — {selected_league}")
+st.title("Corner Edge — Big Five Quantitative Corner Engine")
 active_window = (
     f"{prod_meta['train_date_min']} → {prod_meta['train_date_max']} ({prod_meta['train_n']:,} matches, {prod_meta['anchor_mode']})"
     if use_prod_model
@@ -580,10 +568,7 @@ active_window = (
 )
 st.caption(
     f"Active Engine: **{model_tag}** ({active_window}) | "
-    f"{selected_league} Quality: **{lg_quality.get('badge', '—')}** "
-    f"(r={lg_quality.get('corr', 0.0):.3f}, O9.5 AUC={lg_quality.get('auc95', 0.0):.3f}) | "
-    f"Avg {lg_info.get('avg_corners', 0.0):.2f} corners, VMR {lg_info.get('vmr', 0.0):.3f}, "
-    f"Active κ̂ = {active_pred_kappa:.1f} | Updated {bundle['updated_at']}"
+    f"Updated {bundle['updated_at']}"
 )
 
 tab_slate, tab_ht, tab_ledger, tab_diag = st.tabs([
@@ -608,7 +593,7 @@ def _ev_action_row_css(row) -> str:
 
 
 with tab_slate:
-    st.subheader(f"Upcoming {selected_league} Fixtures — Fair Odds & Inline HKJC EV Scanner")
+    st.subheader("Upcoming Fixtures — Fair Odds & Inline HKJC EV Scanner")
 
     dmeta = st.session_state.get("daily_scan_meta")
     if dmeta and not dmeta.get("error"):
@@ -619,26 +604,10 @@ with tab_slate:
             f"**{dmeta['total_corner_scans']}** EU corner scan(s) · Odds API credits left: **{rem_txt}**."
         )
     elif dmeta and dmeta.get("error"):
-        st.caption(f"Daily cache unavailable ({dmeta['error']}). You can still fetch fixtures live below.")
+        st.caption(f"Daily cache unavailable ({dmeta['error']}).")
 
-    with st.expander(
-        f"📊 {selected_league} Win Rates Across Corner Levels (Big / Small — W/N % | Break-Even Odds)",
-        expanded=False,
-    ):
-        cl_key, cl_label = _validation_slice_checkboxes(f"t1_cl_{selected_league}")
-        if cl_key is None:
-            st.info("Tick **Train (50%)**, **Holdout (20% Unseen)**, or both to view win rates.")
-        else:
-            cl_map = {
-                "train": bundle["corner_level_train"],
-                "holdout": bundle["corner_level_holdout"],
-                "combined": bundle["corner_level_combined"],
-            }
-            cl_lg = cl_map[cl_key]
-            cl_lg = cl_lg[cl_lg["League"] == selected_league].drop(columns=["League"]).reset_index(drop=True)
-            render_copyable_table(cl_lg, formatters={"Line": _num_fmt(1)})
-
-    fc0, fc1, fc2 = st.columns([1.8, 1.9, 2.8])
+    all_leagues_list = list(LEAGUE_CONFIG.keys())
+    fc0, fc1 = st.columns([1.8, 3.6])
     with fc0:
         if st.button("🔄 Refresh Cache & HKJC Odds (0 credits)", type="primary", width="stretch"):
             _fetch_espn_live_board_cached.clear()
@@ -647,83 +616,68 @@ with tab_slate:
             _auto_hydrate_hkjc_odds(team_stats, custom_query=hkjc_gql_query, force=True)
             st.rerun()
     with fc1:
-        if st.button(
-            f"⚡ Fetch Live {selected_league} EU Odds (2 credits)",
-            width="stretch",
-            disabled=not bool(api_key),
-            help="Optional manual Odds API call (2 credits). Daily cache + live HKJC CHL already load automatically for 0 credits.",
-        ):
-            with st.spinner(f"Fetching live {selected_league} EU sharp odds..."):
-                fx_list, meta = fetch_upcoming_fixtures_and_odds(
-                    selected_league, api_key, team_stats, days_ahead=horizon_days
-                )
-                meta["fetched_at"] = now_hkt().strftime("%Y-%m-%d %H:%M HKT") + " (Live)"
-                meta["source"] = "live"
-                st.session_state["odds_api_meta"][selected_league] = meta
-                if meta.get("error"):
-                    st.error(meta["error"])
-                else:
-                    st.session_state["fixtures_by_league"][selected_league] = fx_list
-                    _auto_hydrate_hkjc_odds(team_stats, custom_query=hkjc_gql_query, force=False)
-                    if not fx_list:
-                        st.info(f"No upcoming {selected_league} matches in the next {horizon_days} days.")
-    with fc2:
-        meta_cur = st.session_state["odds_api_meta"].get(selected_league, {})
-        lg_hkjc_cnt = st.session_state.get("hkjc_matched_by_league", {}).get(selected_league, 0)
+        tot_matched_hkjc = sum(st.session_state.get("hkjc_matched_by_league", {}).values())
         tot_hkjc_chl = len(st.session_state.get("hkjc_last_preview", []))
-        hkjc_part = f" | HKJC CHL: **{lg_hkjc_cnt}** matched ({tot_hkjc_chl} live)"
-        if meta_cur.get("fetched_at"):
-            rem_s = meta_cur.get("remaining")
-            rem_part = f" | Credits Left: **{rem_s}**" if rem_s is not None else ""
-            st.caption(f"Auto-Loaded: **{meta_cur.get('fetched_at', '—')}**{hkjc_part}{rem_part}.")
-        else:
-            st.caption(f"Auto-loads Daily Cache + Live HKJC CHL (**0 credits**){hkjc_part}.")
+        rem_s = dmeta.get("credits_remaining") if (dmeta and not dmeta.get("error")) else None
+        rem_part = f" | Credits Left: **{rem_s}**" if rem_s is not None else ""
+        st.caption(
+            f"Auto-loads Daily Cache + Frozen/Live HKJC CHL (**0 credits**) | "
+            f"HKJC CHL: **{tot_matched_hkjc}** matched ({tot_hkjc_chl} live){rem_part}."
+        )
+
+    selected_leagues = st.multiselect(
+        "Select Leagues (Multi-Select — Sorted by Kickoff Date & Time)",
+        all_leagues_list,
+        default=all_leagues_list,
+        key="t1_selected_leagues",
+    )
 
     if st.session_state["hkjc_fetch_status"]:
         lvl, msg = st.session_state["hkjc_fetch_status"]
         if lvl == "warning":
             st.warning(msg)
 
-    all_league_fixtures = st.session_state["fixtures_by_league"].get(selected_league, [])
-    # Apply sidebar Fixture Horizon filter + keep in-play/unfinished matches visible until full time
+    # Combine cached fixtures across all selected leagues + keep unfinished/live matches visible
     now_filter = now_hkt()
-    recent_ymds: set[str] = set()
-    parsed_fx_meta: list[tuple[dict, float | None]] = []
-    for fx in all_league_fixtures:
-        ko_dt = pd.to_datetime(fx.get("kickoff_hkt"), errors="coerce")
-        if pd.isna(ko_dt):
-            parsed_fx_meta.append((fx, None))
-            continue
-        if ko_dt.tzinfo is None:
-            ko_dt = ko_dt.tz_localize(HKT_TZ)
-        ko_py = ko_dt.to_pydatetime()
-        hrs_diff = (ko_py - now_filter).total_seconds() / 3600.0
-        parsed_fx_meta.append((fx, hrs_diff))
-        if -3.0 <= hrs_diff < 0.0:
-            ko_utc = ko_py.astimezone(timezone.utc)
-            recent_ymds.add(ko_utc.strftime("%Y%m%d"))
-            recent_ymds.add((ko_utc - timedelta(days=1)).strftime("%Y%m%d"))
+    recent_ymds_by_lg: dict[str, set[str]] = {}
+    parsed_fx_meta: list[tuple[str, dict, float | None, str]] = []
+    for lg_k in selected_leagues:
+        for fx in st.session_state["fixtures_by_league"].get(lg_k, []):
+            ko_str = str(fx.get("kickoff_hkt") or "")
+            ko_dt = pd.to_datetime(ko_str, errors="coerce")
+            if pd.isna(ko_dt):
+                parsed_fx_meta.append((lg_k, fx, None, "9999-99-99 99:99"))
+                continue
+            if ko_dt.tzinfo is None:
+                ko_dt = ko_dt.tz_localize(HKT_TZ)
+            ko_py = ko_dt.to_pydatetime()
+            hrs_diff = (ko_py - now_filter).total_seconds() / 3600.0
+            parsed_fx_meta.append((lg_k, fx, hrs_diff, ko_dt.strftime("%Y-%m-%d %H:%M")))
+            if -3.0 <= hrs_diff < 0.0:
+                ko_utc = ko_py.astimezone(timezone.utc)
+                s_ymds = recent_ymds_by_lg.setdefault(lg_k, set())
+                s_ymds.add(ko_utc.strftime("%Y%m%d"))
+                s_ymds.add((ko_utc - timedelta(days=1)).strftime("%Y%m%d"))
 
-    espn_live_board = (
-        _fetch_espn_live_board_cached(selected_league, tuple(sorted(recent_ymds)))
-        if recent_ymds
-        else []
-    )
+    espn_live_by_lg = {
+        lg_k: _fetch_espn_live_board_cached(lg_k, tuple(sorted(ymds)))
+        for lg_k, ymds in recent_ymds_by_lg.items()
+    }
 
-    fixtures = []
+    fixtures_with_lg: list[tuple[str, dict, str]] = []
     live_badge_by_ev: dict[str, str] = {}
-    for fx, hrs_diff in parsed_fx_meta:
+    for lg_k, fx, hrs_diff, sort_ko in parsed_fx_meta:
         if hrs_diff is None:
-            fixtures.append(fx)
+            fixtures_with_lg.append((lg_k, fx, sort_ko))
             continue
         if 0.0 <= hrs_diff <= horizon_days * 24.0:
-            fixtures.append(fx)
+            fixtures_with_lg.append((lg_k, fx, sort_ko))
         elif -3.0 <= hrs_diff < 0.0:
             h_nm = str(fx.get("home_team", ""))
             a_nm = str(fx.get("away_team", ""))
             espn_hit = next(
                 (
-                    ev for ev in espn_live_board
+                    ev for ev in espn_live_by_lg.get(lg_k, [])
                     if _espn_team_matches(ev["home"], h_nm) and _espn_team_matches(ev["away"], a_nm)
                 ),
                 None,
@@ -734,11 +688,15 @@ with tab_slate:
                 sd = espn_hit["short_detail"]
                 badge = f"⚪ {sd or 'Pre'}" if espn_hit["state"] == "pre" else f"🔵 {sd or 'LIVE'}"
                 live_badge_by_ev[fx["event_id"]] = badge
-                fixtures.append(fx)
+                fixtures_with_lg.append((lg_k, fx, sort_ko))
             elif hrs_diff >= -2.1:
-                # Fallback if ESPN scoreboard didn't match: keep visible for ~126 min post-kickoff
                 live_badge_by_ev[fx["event_id"]] = "🔵 LIVE"
-                fixtures.append(fx)
+                fixtures_with_lg.append((lg_k, fx, sort_ko))
+
+    # Sort strictly chronologically by Kickoff (HKT) across all selected leagues
+    fixtures_with_lg.sort(key=lambda item: (item[2], item[0], str(item[1].get("home_team", ""))))
+    fixtures = [item[1] for item in fixtures_with_lg]
+    fx_league_by_id = {item[1]["event_id"]: item[0] for item in fixtures_with_lg}
 
     if not fixtures and st.session_state["hkjc_last_preview"]:
         with st.expander(f"Preview Fetched HKJC CHL Lines ({len(st.session_state['hkjc_last_preview'])})", expanded=True):
@@ -753,34 +711,35 @@ with tab_slate:
                 },
             )
 
-    if not fixtures:
+    if not selected_leagues:
+        st.info("Select at least one league above to view upcoming fixtures.")
+    elif not fixtures:
         st.info(
-            f"No {selected_league} fixtures loaded in the next {horizon_days} day(s). "
-            "If this league was skipped in the daily cache (e.g., low-signal league) or hasn't scanned yet, "
-            "click **Fetch Live** above or increase **Fixture Horizon** in the sidebar."
+            f"No fixtures loaded for {', '.join(selected_leagues)} in the next {horizon_days} day(s). "
+            "Try clicking **Refresh Cache & HKJC Odds** above or increasing **Fixture Horizon** in the sidebar."
         )
     else:
-        profiles = team_stats.get(selected_league, {})
         slate_rows = []
         actionable_cards = []
         recordable_picks = []
 
-        for fx in fixtures:
+        for fx_lg, fx, _ in fixtures_with_lg:
             ev_id = fx["event_id"]
             h_team = fx["home_team"]
             a_team = fx["away_team"]
+            profiles = team_stats.get(fx_lg, {})
 
             tg, sup = extract_tg_sup(
                 [fx["odds_h"], fx["odds_d"], fx["odds_a"]],
                 [fx["odds_o"], fx["odds_u"]],
                 goal_line=fx["goal_line"],
             )
-            h_for, h_ag, h_ok, _ = get_team_venue_stats(team_stats, league_defaults, selected_league, h_team, side="H")
-            a_for, a_ag, a_ok, _ = get_team_venue_stats(team_stats, league_defaults, selected_league, a_team, side="A")
-            hs_for, hs_ag = get_team_venue_shots(team_stats, league_defaults, selected_league, h_team, side="H")
-            as_for, as_ag = get_team_venue_shots(team_stats, league_defaults, selected_league, a_team, side="A")
+            h_for, h_ag, h_ok, _ = get_team_venue_stats(team_stats, league_defaults, fx_lg, h_team, side="H")
+            a_for, a_ag, a_ok, _ = get_team_venue_stats(team_stats, league_defaults, fx_lg, a_team, side="A")
+            hs_for, hs_ag = get_team_venue_shots(team_stats, league_defaults, fx_lg, h_team, side="H")
+            as_for, as_ag = get_team_venue_shots(team_stats, league_defaults, fx_lg, a_team, side="A")
             pred = model.predict_fixture(
-                encoder, selected_league, tg, sup, h_for, h_ag, a_for, a_ag,
+                encoder, fx_lg, tg, sup, h_for, h_ag, a_for, a_ag,
                 home_shots_for=hs_for, home_shots_ag=hs_ag,
                 away_shots_for=as_for, away_shots_ag=as_ag,
                 league_defaults=league_defaults,
@@ -822,7 +781,7 @@ with tab_slate:
             if best_side is not None:
                 ho_info = evaluate_holdout_play_worth(
                     bundle,
-                    selected_league,
+                    fx_lg,
                     hkjc_line,
                     best_side,
                     best_prob,
@@ -864,6 +823,7 @@ with tab_slate:
             slate_rows.append({
                 "event_id": ev_id,
                 "Kickoff (HKT)": ko_disp,
+                "League": fx_lg,
                 "Match": match_disp,
                 "Signal": signal,
                 "HO Edge Tag": ho_tag,
@@ -888,6 +848,7 @@ with tab_slate:
             if staking["is_play"] and ho_info is not None and not is_live_match:
                 actionable_cards.append({
                     "Kickoff (HKT)": ko_disp,
+                    "League": fx_lg,
                     "Match": match_disp,
                     "Pick": f"{ho_info['short_code']} ({best_side} {hkjc_line:.1f})",
                     "HKJC Odds": round(best_odds, 2),
@@ -904,10 +865,10 @@ with tab_slate:
                 })
                 recordable_picks.append({
                     "bet_source": "manual_hkjc",
-                    "match_key": make_match_key(selected_league, fx["match_date"], h_team, a_team),
+                    "match_key": make_match_key(fx_lg, fx["match_date"], h_team, a_team),
                     "match_date": fx["match_date"],
                     "kickoff_hkt": fx["kickoff_hkt"],
-                    "league": selected_league,
+                    "league": fx_lg,
                     "home_team": h_team,
                     "away_team": a_team,
                     "bet_side": best_side,
@@ -942,7 +903,7 @@ with tab_slate:
             ["View (Copyable)", "Edit HKJC Odds"],
             horizontal=True,
             label_visibility="collapsed",
-            key=f"slate_mode_{selected_league}",
+            key="slate_mode_multi",
         )
 
         edited_slate = None
@@ -963,6 +924,7 @@ with tab_slate:
                 },
                 col_styles={
                     "Kickoff (HKT)": "white-space:nowrap;",
+                    "League": "white-space:nowrap;",
                     "Exp Total": "white-space:nowrap;",
                     "HO 20% Win%": "white-space:nowrap;",
                     "HO Sim ROI": "white-space:nowrap;",
@@ -986,7 +948,7 @@ with tab_slate:
                     "Even Stake": st.column_config.NumberColumn("Even Stake", format="$%.0f"),
                     "Conf Stake": st.column_config.NumberColumn("Conf Stake", format="$%.0f"),
                 },
-                key=f"slate_editor_{selected_league}",
+                key="slate_editor_multi",
             )
 
         if slate_mode == "Edit HKJC Odds":
@@ -1011,7 +973,8 @@ with tab_slate:
                         }
                         if db_ok and has_manual_odds and ev_id in fx_by_id:
                             tfx = fx_by_id[ev_id]
-                            mk = make_match_key(selected_league, tfx["match_date"], tfx["home_team"], tfx["away_team"])
+                            tfx_lg = fx_league_by_id.get(ev_id, tfx.get("league", "EPL"))
+                            mk = make_match_key(tfx_lg, tfx["match_date"], tfx["home_team"], tfx["away_team"])
                             pm_cache[mk] = {
                                 "line": ln_v,
                                 "over": None if pd.isna(ov_v) else ov_v,
@@ -1019,7 +982,7 @@ with tab_slate:
                                 "match_date": tfx["match_date"],
                                 "home_team": tfx["home_team"],
                                 "away_team": tfx["away_team"],
-                                "league": selected_league,
+                                "league": tfx_lg,
                                 "updated_hkt": now_str,
                             }
                             pm_dirty = True
@@ -1079,11 +1042,12 @@ with tab_slate:
         # Cached daily EU/Pinnacle corner-odds scan results (0 API credits)
         cached_scans = [
             s for s in st.session_state.get("daily_corner_scans", [])
-            if isinstance(s, dict) and s.get("league") == selected_league
+            if isinstance(s, dict) and s.get("league") in selected_leagues
         ]
+        cached_scans.sort(key=lambda s: str(s.get("kickoff_hkt") or ""))
         if cached_scans:
             with st.expander(
-                f"🤖 Daily GitHub Auto-Scan Corner Results — {selected_league} ({len(cached_scans)} match(es), 0 credits)",
+                f"🤖 Daily GitHub Auto-Scan Corner Results ({len(cached_scans)} match(es), 0 credits)",
                 expanded=True,
             ):
                 cs_rows = []
@@ -1096,6 +1060,7 @@ with tab_slate:
                     )
                     cs_rows.append({
                         "Kickoff (HKT)": s.get("kickoff_hkt", "—"),
+                        "League": s.get("league", "—"),
                         "Match": f"{s.get('home_team', '')} vs {s.get('away_team', '')}",
                         "Exp Total": s.get("mu_total"),
                         "κ̂": s.get("kappa"),
@@ -1121,7 +1086,7 @@ with tab_slate:
             expanded=False,
         ):
             st.caption(
-                f"Optional manual trigger (GitHub Actions already runs this once per day). Uses **{model_tag}** to scan "
+                f"Optional manual trigger (GitHub Actions already runs near-closing auto-scanning every 2 hours). Uses **{model_tag}** to scan "
                 f"`alternate_totals_corners` per event inside the kickoff window and log the best `+EV ≥ {min_ev_threshold:.1f}%` "
                 "bet straight into **Auto Model Book (`auto_pinnacle`)**. Already-logged `match_key`s are skipped **before** calling the API."
             )
@@ -1133,7 +1098,7 @@ with tab_slate:
                     max_value=168,
                     value=(2, 24),
                     step=1,
-                    key=f"auto_win_{selected_league}",
+                    key="auto_win_multi",
                 )
             with ac2:
                 corner_regions = st.selectbox(
@@ -1141,7 +1106,7 @@ with tab_slate:
                     ["eu", "eu,uk"],
                     index=0,
                     help="eu = 1 credit/match (Pinnacle priority). eu,uk = 2 credits/match.",
-                    key=f"auto_reg_{selected_league}",
+                    key="auto_reg_multi",
                 )
             with ac3:
                 auto_min_prob = st.number_input(
@@ -1151,17 +1116,9 @@ with tab_slate:
                     value=40.0,
                     step=5.0,
                     help="Default 40% (and |line - μ| ≤ 1.5, max 65%) to avoid tail-line Winner's Curse.",
-                    key=f"auto_minp_{selected_league}",
+                    key="auto_minp_multi",
                 )
             credit_per_match = len([r for r in corner_regions.split(",") if r.strip()])
-
-            allow_low_signal = True
-            if lg_quality.get("tier") == "red":
-                allow_low_signal = st.checkbox(
-                    f"Override Low-Signal Guardrail and allow Auto-Scan on {selected_league}",
-                    value=False,
-                    key=f"auto_override_red_{selected_league}",
-                )
 
             existing_auto_df, _ = load_bets()
             logged_auto_keys = get_logged_auto_match_keys(existing_auto_df)
@@ -1169,8 +1126,8 @@ with tab_slate:
 
             in_window = []
             already_logged = 0
-            for fx in fixtures:
-                mk = make_match_key(selected_league, fx["match_date"], fx["home_team"], fx["away_team"])
+            for fx_lg, fx, _ in fixtures_with_lg:
+                mk = make_match_key(fx_lg, fx["match_date"], fx["home_team"], fx["away_team"])
                 ko_dt = pd.to_datetime(fx["kickoff_hkt"], errors="coerce")
                 if pd.isna(ko_dt):
                     continue
@@ -1181,7 +1138,7 @@ with tab_slate:
                     if mk in logged_auto_keys:
                         already_logged += 1
                     else:
-                        in_window.append((fx, mk, hrs_away))
+                        in_window.append((fx_lg, fx, mk, hrs_away))
 
             est_credits = len(in_window) * credit_per_match
             st.caption(
@@ -1192,31 +1149,31 @@ with tab_slate:
 
             if st.button(
                 f"Run Auto-Scan ({len(in_window)} match(es), {est_credits} credits)",
-                disabled=(not bool(api_key) or len(in_window) == 0 or not allow_low_signal),
+                disabled=(not bool(api_key) or len(in_window) == 0),
                 width="stretch",
-                key=f"auto_scan_btn_{selected_league}",
+                key="auto_scan_btn_multi",
             ):
                 report_rows = []
                 to_insert = []
                 last_rem = None
                 with st.spinner(f"Scanning alternate corner totals for {len(in_window)} match(es)..."):
-                    for fx, mk, hrs_away in in_window:
+                    for fx_lg, fx, mk, hrs_away in in_window:
                         h_team, a_team = fx["home_team"], fx["away_team"]
                         c_data, c_meta = fetch_event_corners_odds(
-                            selected_league, fx["event_id"], api_key, regions=corner_regions
+                            fx_lg, fx["event_id"], api_key, regions=corner_regions
                         )
                         if c_meta.get("remaining") is not None:
                             last_rem = c_meta["remaining"]
-                            st.session_state["odds_api_meta"].setdefault(selected_league, {}).update({
+                            st.session_state["odds_api_meta"].setdefault(fx_lg, {}).update({
                                 "remaining": c_meta["remaining"],
                                 "last_cost": c_meta.get("last_cost"),
                                 "fetched_at": now_hkt().strftime("%Y-%m-%d %H:%M HKT") + " (Live)",
                             })
                         if c_meta.get("error"):
-                            report_rows.append({"Match": f"{h_team} vs {a_team}", "Result": f"Error: {c_meta['error']}"})
+                            report_rows.append({"League": fx_lg, "Match": f"{h_team} vs {a_team}", "Result": f"Error: {c_meta['error']}"})
                             continue
                         if not c_data:
-                            report_rows.append({"Match": f"{h_team} vs {a_team}", "Result": "No corner odds available"})
+                            report_rows.append({"League": fx_lg, "Match": f"{h_team} vs {a_team}", "Result": "No corner odds available"})
                             continue
 
                         tg, sup = extract_tg_sup(
@@ -1224,12 +1181,12 @@ with tab_slate:
                             [fx["odds_o"], fx["odds_u"]],
                             goal_line=fx["goal_line"],
                         )
-                        h_for, h_ag, _, _ = get_team_venue_stats(team_stats, league_defaults, selected_league, h_team, side="H")
-                        a_for, a_ag, _, _ = get_team_venue_stats(team_stats, league_defaults, selected_league, a_team, side="A")
-                        hs_for, hs_ag = get_team_venue_shots(team_stats, league_defaults, selected_league, h_team, side="H")
-                        as_for, as_ag = get_team_venue_shots(team_stats, league_defaults, selected_league, a_team, side="A")
+                        h_for, h_ag, _, _ = get_team_venue_stats(team_stats, league_defaults, fx_lg, h_team, side="H")
+                        a_for, a_ag, _, _ = get_team_venue_stats(team_stats, league_defaults, fx_lg, a_team, side="A")
+                        hs_for, hs_ag = get_team_venue_shots(team_stats, league_defaults, fx_lg, h_team, side="H")
+                        as_for, as_ag = get_team_venue_shots(team_stats, league_defaults, fx_lg, a_team, side="A")
                         pred = model.predict_fixture(
-                            encoder, selected_league, tg, sup, h_for, h_ag, a_for, a_ag,
+                            encoder, fx_lg, tg, sup, h_for, h_ag, a_for, a_ag,
                             home_shots_for=hs_for, home_shots_ag=hs_ag,
                             away_shots_for=as_for, away_shots_ag=as_ag,
                             league_defaults=league_defaults,
@@ -1247,6 +1204,7 @@ with tab_slate:
                         )
                         if not play:
                             report_rows.append({
+                                "League": fx_lg,
                                 "Match": f"{h_team} vs {a_team}",
                                 "Result": f"PASS (Exp {pred['mu_total']:.2f}, κ̂ {pred['kappa']:.1f}, Src: {c_data['source']})",
                             })
@@ -1254,7 +1212,7 @@ with tab_slate:
 
                         ho_auto = evaluate_holdout_play_worth(
                             bundle,
-                            selected_league,
+                            fx_lg,
                             play["line"],
                             play["bet_side"],
                             play["model_prob"] / 100.0,
@@ -1266,7 +1224,7 @@ with tab_slate:
                             "match_key": mk,
                             "match_date": fx["match_date"],
                             "kickoff_hkt": fx["kickoff_hkt"],
-                            "league": selected_league,
+                            "league": fx_lg,
                             "home_team": h_team,
                             "away_team": a_team,
                             "bet_side": play["bet_side"],
@@ -1285,6 +1243,7 @@ with tab_slate:
                             "notes": f"Auto ({play['source']}, {hrs_away:.1f}h pre-KO) [{model_tag}] | H {pred['mu_home']:.2f}/A {pred['mu_away']:.2f} | κ̂={pred['kappa']:.1f} | {ho_auto['worth_short']}",
                         })
                         report_rows.append({
+                            "League": fx_lg,
                             "Match": f"{h_team} vs {a_team}",
                             "HO Edge": ho_auto["tag"],
                             "HO 20% Win%": ho_auto["ho_wr_cell"],
@@ -1298,16 +1257,16 @@ with tab_slate:
                 else:
                     insert_msg = "No new +EV auto bets triggered."
 
-                st.session_state["auto_scan_report"][selected_league] = {
+                st.session_state["auto_scan_report"]["multi"] = {
                     "msg": insert_msg + (f" | API credits left: {last_rem}" if last_rem is not None else ""),
                     "rows": report_rows,
                 }
                 if inserted_cnt > 0:
-                    st.success(st.session_state["auto_scan_report"][selected_league]["msg"])
+                    st.success(st.session_state["auto_scan_report"]["multi"]["msg"])
                 else:
-                    st.info(st.session_state["auto_scan_report"][selected_league]["msg"])
+                    st.info(st.session_state["auto_scan_report"]["multi"]["msg"])
 
-            rep = st.session_state["auto_scan_report"].get(selected_league)
+            rep = st.session_state["auto_scan_report"].get("multi")
             if rep and rep.get("rows"):
                 render_copyable_table(pd.DataFrame(rep["rows"]))
 
@@ -1315,33 +1274,34 @@ with tab_slate:
     st.markdown("---")
     with st.expander("🧮 Manual Match / What-If Calculator (Lineup, Weather, Off-Slate & Alt Lines)", expanded=False):
         st.caption("Tweak rolling team form for injuries/lineups, test custom TG/SUP odds, or log an off-slate match without spending API credits.")
-        teams = sorted(team_stats.get(selected_league, {}).keys())
+        calc_league = st.selectbox("League", all_leagues_list, index=0, key="calc_lg_sel")
+        teams = sorted(team_stats.get(calc_league, {}).keys())
 
         if len(teams) < 2:
             st.warning("Not enough teams loaded for this league.")
         else:
             col1, col2 = st.columns(2)
             with col1:
-                home_team = st.selectbox("Home Team", teams, index=0, key=f"calc_h_{selected_league}")
+                home_team = st.selectbox("Home Team", teams, index=0, key=f"calc_h_{calc_league}")
             with col2:
-                away_team = st.selectbox("Away Team", teams, index=1, key=f"calc_a_{selected_league}")
+                away_team = st.selectbox("Away Team", teams, index=1, key=f"calc_a_{calc_league}")
 
             if home_team == away_team:
                 st.warning("Please choose two different teams.")
             else:
-                dh_for, dh_ag, _, _ = get_team_venue_stats(team_stats, league_defaults, selected_league, home_team, side="H")
-                da_for, da_ag, _, _ = get_team_venue_stats(team_stats, league_defaults, selected_league, away_team, side="A")
+                dh_for, dh_ag, _, _ = get_team_venue_stats(team_stats, league_defaults, calc_league, home_team, side="H")
+                da_for, da_ag, _, _ = get_team_venue_stats(team_stats, league_defaults, calc_league, away_team, side="A")
 
                 st.markdown("**Venue-Shrunk Rolling Corner Form (Editable for Lineups/Injuries)**")
                 v1, v2, v3, v4 = st.columns(4)
                 with v1:
-                    h_for = st.number_input(f"{home_team} Won (H)", 1.0, 12.0, round(float(dh_for), 2), 0.1, key=f"hf_{selected_league}_{home_team}")
+                    h_for = st.number_input(f"{home_team} Won (H)", 1.0, 12.0, round(float(dh_for), 2), 0.1, key=f"hf_{calc_league}_{home_team}")
                 with v2:
-                    h_ag = st.number_input(f"{home_team} Conc (H)", 1.0, 12.0, round(float(dh_ag), 2), 0.1, key=f"ha_{selected_league}_{home_team}")
+                    h_ag = st.number_input(f"{home_team} Conc (H)", 1.0, 12.0, round(float(dh_ag), 2), 0.1, key=f"ha_{calc_league}_{home_team}")
                 with v3:
-                    a_for = st.number_input(f"{away_team} Won (A)", 1.0, 12.0, round(float(da_for), 2), 0.1, key=f"af_{selected_league}_{away_team}")
+                    a_for = st.number_input(f"{away_team} Won (A)", 1.0, 12.0, round(float(da_for), 2), 0.1, key=f"af_{calc_league}_{away_team}")
                 with v4:
-                    a_ag = st.number_input(f"{away_team} Conc (A)", 1.0, 12.0, round(float(da_ag), 2), 0.1, key=f"aa_{selected_league}_{away_team}")
+                    a_ag = st.number_input(f"{away_team} Conc (A)", 1.0, 12.0, round(float(da_ag), 2), 0.1, key=f"aa_{calc_league}_{away_team}")
 
                 st.markdown("**Pre-Match 1X2 & Goals Odds**")
                 o1, o2, o3, o4, o5, o6 = st.columns(6)
@@ -1359,10 +1319,10 @@ with tab_slate:
                     odds_u25 = st.number_input("Goals Under", 1.05, 6.0, 1.95, 0.01)
 
                 tg_val, sup_val = extract_tg_sup([odds_h, odds_d, odds_a], [odds_o25, odds_u25], goal_line=g_line)
-                hs_for, hs_ag = get_team_venue_shots(team_stats, league_defaults, selected_league, home_team, side="H")
-                as_for, as_ag = get_team_venue_shots(team_stats, league_defaults, selected_league, away_team, side="A")
+                hs_for, hs_ag = get_team_venue_shots(team_stats, league_defaults, calc_league, home_team, side="H")
+                as_for, as_ag = get_team_venue_shots(team_stats, league_defaults, calc_league, away_team, side="A")
                 pred = model.predict_fixture(
-                    encoder, selected_league, tg_val, sup_val, h_for, h_ag, a_for, a_ag,
+                    encoder, calc_league, tg_val, sup_val, h_for, h_ag, a_for, a_ag,
                     home_shots_for=hs_for, home_shots_ag=hs_ag,
                     away_shots_for=as_for, away_shots_ag=as_ag,
                     league_defaults=league_defaults,
@@ -1388,8 +1348,8 @@ with tab_slate:
                     },
                 )
 
-                hp = team_stats.get(selected_league, {}).get(home_team, {})
-                ap = team_stats.get(selected_league, {}).get(away_team, {})
+                hp = team_stats.get(calc_league, {}).get(home_team, {})
+                ap = team_stats.get(calc_league, {}).get(away_team, {})
                 if hp and ap:
                     st.markdown("**Last-10-Match Corner Drivers Profile**")
                     prof_df = pd.DataFrame([
@@ -1444,7 +1404,7 @@ with tab_slate:
                     sizing_mode=sizing_mode, min_ev_threshold=min_ev_threshold,
                 )
                 ho_calc = evaluate_holdout_play_worth(
-                    bundle, selected_league, bet_line, bet_side, sel_prob,
+                    bundle, calc_league, bet_line, bet_side, sel_prob,
                     offered_odds=bet_odds, vig_margin=0.07,
                 )
 
@@ -1488,10 +1448,10 @@ with tab_slate:
                     full_note = f"{base_note} [{model_tag}] | H {pred['mu_home']:.2f}/A {pred['mu_away']:.2f} | {ho_calc['worth_short']}".strip()
                     rec = {
                         "bet_source": "manual_hkjc",
-                        "match_key": make_match_key(selected_league, rec_date_str, home_team, away_team),
+                        "match_key": make_match_key(calc_league, rec_date_str, home_team, away_team),
                         "match_date": rec_date_str,
                         "kickoff_hkt": rec_date_str,
-                        "league": selected_league,
+                        "league": calc_league,
                         "home_team": home_team,
                         "away_team": away_team,
                         "bet_side": bet_side,
@@ -1518,6 +1478,37 @@ with tab_slate:
                             st.success(msg)
                         else:
                             st.error(msg)
+
+    st.markdown("---")
+    st.markdown("#### 📊 Win Rates Across Corner Levels (Big / Small — W/N % | Break-Even Odds)")
+    if "t1_be_league" not in st.session_state or st.session_state["t1_be_league"] not in all_leagues_list:
+        st.session_state["t1_be_league"] = all_leagues_list[0]
+    be_cols = st.columns(len(all_leagues_list))
+    for i_lg, lg_btn in enumerate(all_leagues_list):
+        is_cur_be = (st.session_state["t1_be_league"] == lg_btn)
+        if be_cols[i_lg].button(
+            lg_btn,
+            type="primary" if is_cur_be else "secondary",
+            width="stretch",
+            key=f"t1_be_btn_{lg_btn}",
+        ):
+            st.session_state["t1_be_league"] = lg_btn
+            st.rerun()
+
+    be_active_lg = st.session_state["t1_be_league"]
+    cl_key, cl_label = _validation_slice_checkboxes("t1_cl_bottom")
+    if cl_key is None:
+        st.info("Tick **Train (50%)**, **Holdout (20% Unseen)**, or both to view win rates.")
+    else:
+        cl_map = {
+            "train": bundle["corner_level_train"],
+            "holdout": bundle["corner_level_holdout"],
+            "combined": bundle["corner_level_combined"],
+        }
+        cl_lg = cl_map[cl_key]
+        cl_lg = cl_lg[cl_lg["League"] == be_active_lg].drop(columns=["League"]).reset_index(drop=True)
+        st.caption(f"Showing **{be_active_lg}** — {cl_label}")
+        render_copyable_table(cl_lg, formatters={"Line": _num_fmt(1)})
 
 
 # ============================================================
@@ -2387,13 +2378,13 @@ with tab_ht:
     else:
         verified_n = int(df_ht.get("split_verified", pd.Series(False, index=df_ht.index)).fillna(False).astype(bool).sum()) if not df_ht.empty else 0
         hkjc_logged_n = int(df_ht.get("hkjc_logged", pd.Series(False, index=df_ht.index)).fillna(False).astype(bool).sum()) if not df_ht.empty else 0
-        f_2h_global, _ = compute_empirical_2h_share(df_ht, league=selected_league, min_rows=50)
+        f_2h_global, _ = compute_empirical_2h_share(df_ht, league=None, min_rows=50)
 
     g1, g2, g3 = st.columns(3)
     g1.metric("Verified HT/FT Rows", f"{verified_n} / 300", f"{min(100, int(verified_n / 300 * 100))}% to Stat Gate")
     g2.metric("Real HKJC Live Snapshots", f"{hkjc_logged_n} / 100", f"{min(100, int(hkjc_logged_n / 100 * 100))}% to ROI Gate")
     g3.metric(
-        f"2H Corner Share ({selected_league})",
+        "2H Corner Share (Big Five)",
         f"{f_2h_global * 100:.1f}%",
         "Empirical" if verified_n >= 50 else "Default 55% (<50 rows)",
     )
@@ -2432,7 +2423,7 @@ with tab_ht:
         }
         if tc in code_map:
             return code_map[tc]
-        if "english premier" in tn or "premier league" in tn:
+        if "english premier" in tn:
             return "EPL"
         if "spanish division 1" in tn or "la liga" in tn:
             return "La Liga"
@@ -2660,9 +2651,7 @@ with tab_ht:
         ht_league = st.selectbox(
             "ESPN Match League",
             ["Bundesliga", "La Liga", "Serie A", "EPL", "Ligue 1"],
-            index=["Bundesliga", "La Liga", "Serie A", "EPL", "Ligue 1"].index(selected_league)
-            if selected_league in ("Bundesliga", "La Liga", "Serie A", "EPL", "Ligue 1")
-            else 0,
+            index=0,
             key="ht_league_sel",
         )
     with hc2:
@@ -2788,7 +2777,7 @@ with tab_ht:
             st.write(f"- {fl}")
 
         # Neutral Remaining-Time Baseline (aligned with HKJC Full-Time Match Total Corner lines)
-        ht_lg_info = bundle["league_info"].get(ht_league, lg_info)
+        ht_lg_info = bundle["league_info"].get(ht_league, {})
         f_2h_lg, _ = compute_empirical_2h_share(df_ht, league=ht_league, min_rows=50) if not df_ht.empty else (0.55, 0)
         mu_for_base = pre_mu if pre_mu is not None else float(ht_lg_info.get("prod_mu", 9.8))
         kap_for_base = pre_kap if pre_kap is not None else float(ht_lg_info.get("prod_kappa", 55.0))
