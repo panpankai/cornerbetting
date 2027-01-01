@@ -583,15 +583,6 @@ tab_slate, tab_ht, tab_ledger, tab_diag = st.tabs([
 # TAB 1: UPCOMING SLATE & INLINE HKJC SCANNER
 # ============================================================
 
-def _ev_action_row_css(row) -> str:
-    tag = str(row.get("HO Edge Tag", ""))
-    if "🟢" in tag:
-        return "background-color: #d4edda; color: #155724; font-weight: 600;"
-    if "🔴" in tag:
-        return "background-color: #f8d7da; color: #721c24; font-weight: 600;"
-    return "background-color: #fff3cd; color: #856404; font-weight: 600;"
-
-
 with tab_slate:
     st.subheader("Upcoming Fixtures — Fair Odds & Inline HKJC EV Scanner")
 
@@ -608,7 +599,7 @@ with tab_slate:
 
     all_leagues_list = [lg for lg in ["EPL", "La Liga", "Serie A", "Bundesliga", "Ligue 1"] if lg in LEAGUE_CONFIG]
 
-    # Initialize checkbox states for the Select Leagues dropdown popover
+    # Initialize checkbox states for inline League filter + Reset
     if "t1_lg_chk_all" not in st.session_state:
         st.session_state["t1_lg_chk_all"] = True
     for _lg_opt in all_leagues_list:
@@ -629,18 +620,10 @@ with tab_slate:
         st.session_state["t1_lg_chk_all"] = True
         for _lg in all_leagues_list:
             st.session_state[f"t1_lg_chk_{_lg}"] = True
+        st.session_state["t1_flt_pos_roi"] = False
+        st.session_state["t1_flt_pos_ev"] = False
 
-    cur_selected_preview = [lg for lg in all_leagues_list if st.session_state.get(f"t1_lg_chk_{lg}", True)]
-    if len(cur_selected_preview) == len(all_leagues_list):
-        lg_drop_label = f"Select Leagues: All ({len(all_leagues_list)}/{len(all_leagues_list)})"
-    elif len(cur_selected_preview) == 0:
-        lg_drop_label = f"Select Leagues: None (0/{len(all_leagues_list)})"
-    elif len(cur_selected_preview) <= 2:
-        lg_drop_label = f"Select Leagues: {', '.join(cur_selected_preview)}"
-    else:
-        lg_drop_label = f"Select Leagues: {len(cur_selected_preview)}/{len(all_leagues_list)} Selected"
-
-    fc0, fc1, fc2 = st.columns([1.8, 1.8, 2.8])
+    fc0, fc1 = st.columns([1.8, 3.8])
     with fc0:
         if st.button("🔄 Refresh Cache & HKJC Odds (0 credits)", type="primary", width="stretch"):
             _fetch_espn_live_board_cached.clear()
@@ -649,14 +632,6 @@ with tab_slate:
             _auto_hydrate_hkjc_odds(team_stats, custom_query=hkjc_gql_query, force=True)
             st.rerun()
     with fc1:
-        with st.popover(lg_drop_label, width="stretch"):
-            st.checkbox("Select All", key="t1_lg_chk_all", on_change=_on_t1_select_all)
-            st.divider()
-            for _lg_opt in all_leagues_list:
-                st.checkbox(_lg_opt, key=f"t1_lg_chk_{_lg_opt}", on_change=_on_t1_single_lg)
-            st.divider()
-            st.button("Reset", width="stretch", on_click=_on_t1_reset_leagues, key="t1_lg_reset_btn")
-    with fc2:
         tot_matched_hkjc = sum(st.session_state.get("hkjc_matched_by_league", {}).values())
         tot_hkjc_chl = len(st.session_state.get("hkjc_last_preview", []))
         rem_s = dmeta.get("credits_remaining") if (dmeta and not dmeta.get("error")) else None
@@ -664,6 +639,31 @@ with tab_slate:
         st.caption(
             f"Auto-loads Daily Cache + Frozen/Live HKJC CHL (**0 credits**) | "
             f"HKJC CHL: **{tot_matched_hkjc}** matched ({tot_hkjc_chl} live){rem_part}."
+        )
+
+    # Inline League Checkboxes + Reset button (no dropdown wrapper)
+    lg_cols = st.columns([1.15, 0.85, 0.95, 0.95, 1.15, 0.95, 0.9])
+    with lg_cols[0]:
+        st.checkbox("Select All", key="t1_lg_chk_all", on_change=_on_t1_select_all)
+    for _i_lg, _lg_opt in enumerate(all_leagues_list):
+        with lg_cols[_i_lg + 1]:
+            st.checkbox(_lg_opt, key=f"t1_lg_chk_{_lg_opt}", on_change=_on_t1_single_lg)
+    with lg_cols[-1]:
+        st.button("Reset", width="stretch", on_click=_on_t1_reset_leagues, key="t1_lg_reset_btn")
+
+    # Quick positive-value display filters
+    flt_c1, flt_c2, flt_c3 = st.columns([1.7, 1.7, 3.0])
+    with flt_c1:
+        only_pos_sim_roi = st.checkbox(
+            "Positive HO Sim ROI (> 0%)",
+            value=False,
+            key="t1_flt_pos_roi",
+        )
+    with flt_c2:
+        only_pos_best_ev = st.checkbox(
+            "Positive Best EV% (> 0%)",
+            value=False,
+            key="t1_flt_pos_ev",
         )
 
     selected_leagues = [lg for lg in all_leagues_list if st.session_state.get(f"t1_lg_chk_{lg}", True)]
@@ -756,7 +756,6 @@ with tab_slate:
         )
     else:
         slate_rows = []
-        actionable_cards = []
         recordable_picks = []
 
         for fx_lg, fx, _ in fixtures_with_lg:
@@ -856,8 +855,11 @@ with tab_slate:
                 c_part = f" · C={int(run_c)}" if run_c is not None else ""
                 ko_disp = f"{ko_disp} ({live_badge_by_ev[ev_id]}{c_part})"
 
+            ho_sim_roi_val = ho_info["ho_sim_roi"] if ho_info is not None else np.nan
             slate_rows.append({
                 "event_id": ev_id,
+                "_ho_sim_roi": ho_sim_roi_val,
+                "_best_ev": best_ev,
                 "Kickoff (HKT)": ko_disp,
                 "League": fx_lg,
                 "Match": match_disp,
@@ -882,23 +884,6 @@ with tab_slate:
             })
 
             if staking["is_play"] and ho_info is not None and not is_live_match:
-                actionable_cards.append({
-                    "Kickoff (HKT)": ko_disp,
-                    "League": fx_lg,
-                    "Match": match_disp,
-                    "Pick": f"{ho_info['short_code']} ({best_side} {hkjc_line:.1f})",
-                    "HKJC Odds": round(best_odds, 2),
-                    "Model P %": round(best_prob * 100.0, 1),
-                    "Best EV %": round(best_ev, 2),
-                    "HO Edge Tag": ho_info["tag"],
-                    "HO 20% Win%": ho_info["ho_wr_cell"],
-                    "HO Sim ROI": ho_info["ho_sim_roi_cell"],
-                    "HKJC vs BE": ho_info["odds_vs_be_cell"],
-                    "HO League Raw WR": ho_info["raw_wn"],
-                    "Combined 70% WR": ho_info["combined_wn"],
-                    "Even Stake": staking["flat_stake"],
-                    "Conf Stake": staking["conf_stake"],
-                })
                 recordable_picks.append({
                     "bet_source": "manual_hkjc",
                     "match_key": make_match_key(fx_lg, fx["match_date"], h_team, a_team),
@@ -923,198 +908,156 @@ with tab_slate:
                     "notes": f"HKJC Slate ({fx['odds_source']}) [{model_tag}] | H {pred['mu_home']:.2f}/A {pred['mu_away']:.2f} | {ho_info['worth_short']}",
                 })
 
-        df_slate = pd.DataFrame(slate_rows)
-        event_ids = df_slate["event_id"].tolist()
-        display_cols = [c for c in df_slate.columns if c != "event_id"]
-        editable_cols = ["HKJC Line", "HKJC Over", "HKJC Under"]
-        disabled_cols = [c for c in display_cols if c not in editable_cols]
+        total_before_filter = len(slate_rows)
+        filtered_rows = []
+        for _r in slate_rows:
+            if only_pos_sim_roi and not (pd.notna(_r["_ho_sim_roi"]) and float(_r["_ho_sim_roi"]) > 0.0):
+                continue
+            if only_pos_best_ev and not (pd.notna(_r["_best_ev"]) and float(_r["_best_ev"]) > 0.0):
+                continue
+            filtered_rows.append(_r)
 
-        st.caption(
-            "Compare **Fair 9.5 / 10.5 (O/U)** against HKJC's board. **View (Copyable)** renders plain HTML so `Ctrl+A` "
-            "or dragging copies headers & rows directly; switch to **Edit HKJC Odds** to type lines/odds manually. (`*` = league-average fallback.)"
-        )
+        if only_pos_sim_roi or only_pos_best_ev:
+            with flt_c3:
+                st.caption(f"Showing **{len(filtered_rows)}** of **{total_before_filter}** fixture(s) matching filter(s).")
 
-        slate_mode = st.radio(
-            "Slate Table Mode",
-            ["View (Copyable)", "Edit HKJC Odds"],
-            horizontal=True,
-            label_visibility="collapsed",
-            key="slate_mode_multi",
-        )
-
-        edited_slate = None
-        if slate_mode == "View (Copyable)":
-            render_copyable_table(
-                df_slate[display_cols],
-                formatters={
-                    "TG": _num_fmt(2),
-                    "SUP": _num_fmt(2, signed=True),
-                    "Exp Total": _num_fmt(2),
-                    "Comb Shots/G": _num_fmt(1),
-                    "HKJC Line": _num_fmt(1),
-                    "HKJC Over": _num_fmt(2),
-                    "HKJC Under": _num_fmt(2),
-                    "Best EV %": _num_fmt(2, suffix="%", signed=True),
-                    "Even Stake": _num_fmt(0, prefix="$"),
-                    "Conf Stake": _num_fmt(0, prefix="$"),
-                },
-                col_styles={
-                    "Kickoff (HKT)": "white-space:nowrap;",
-                    "League": "white-space:nowrap;",
-                    "Exp Total": "white-space:nowrap;",
-                    "HO 20% Win%": "white-space:nowrap;",
-                    "HO Sim ROI": "white-space:nowrap;",
-                    "HKJC vs BE": "white-space:nowrap;",
-                },
+        if not filtered_rows:
+            st.info(
+                f"No fixtures match the active display filter(s) ({total_before_filter} total fixture(s) before filtering). "
+                "Untick a filter or click **Reset** above to view all matches."
             )
         else:
-            edited_slate = st.data_editor(
-                df_slate[display_cols],
-                width="stretch",
-                hide_index=True,
-                disabled=disabled_cols,
-                column_config={
-                    "TG": st.column_config.NumberColumn("TG", format="%.2f"),
-                    "SUP": st.column_config.NumberColumn("SUP", format="%+.2f"),
-                    "Exp Total": st.column_config.NumberColumn("Exp Total", format="%.2f"),
-                    "HKJC Line": st.column_config.NumberColumn("HKJC Line", min_value=5.5, max_value=16.5, step=0.5, format="%.1f"),
-                    "HKJC Over": st.column_config.NumberColumn("HKJC Over", min_value=1.01, max_value=15.0, step=0.01, format="%.2f"),
-                    "HKJC Under": st.column_config.NumberColumn("HKJC Under", min_value=1.01, max_value=15.0, step=0.01, format="%.2f"),
-                    "Best EV %": st.column_config.NumberColumn("Best EV %", format="%+.2f%%"),
-                    "Even Stake": st.column_config.NumberColumn("Even Stake", format="$%.0f"),
-                    "Conf Stake": st.column_config.NumberColumn("Conf Stake", format="$%.0f"),
-                },
-                key="slate_editor_multi",
+            df_slate = pd.DataFrame(filtered_rows)
+            event_ids = df_slate["event_id"].tolist()
+            display_cols = [c for c in df_slate.columns if c != "event_id" and not str(c).startswith("_")]
+            editable_cols = ["HKJC Line", "HKJC Over", "HKJC Under"]
+            disabled_cols = [c for c in display_cols if c not in editable_cols]
+
+            st.caption(
+                "Compare **Fair 9.5 / 10.5 (O/U)** against HKJC's board. **View (Copyable)** renders plain HTML so `Ctrl+A` "
+                "or dragging copies headers & rows directly; switch to **Edit HKJC Odds** to type lines/odds manually. (`*` = league-average fallback.)"
             )
 
-        if slate_mode == "Edit HKJC Odds":
-            b1, b2, b3 = st.columns([1.8, 2.2, 1.4])
-            with b1:
-                if st.button("Apply HKJC Odds & Recalculate EV", type="primary", width="stretch"):
-                    ed_reset = edited_slate.reset_index(drop=True)
-                    fx_by_id = {f["event_id"]: f for f in fixtures}
-                    pm_cache = load_hkjc_prematch_cache() if db_ok else {}
-                    pm_dirty = False
-                    now_str = now_hkt().strftime("%Y-%m-%d %H:%M HKT")
-                    for ev_id, (_, ed_row) in zip(event_ids, ed_reset.iterrows()):
-                        has_manual_odds = pd.notna(ed_row["HKJC Over"]) or pd.notna(ed_row["HKJC Under"])
-                        ln_v = float(ed_row["HKJC Line"]) if pd.notna(ed_row["HKJC Line"]) else 9.5
-                        ov_v = float(ed_row["HKJC Over"]) if pd.notna(ed_row["HKJC Over"]) else np.nan
-                        un_v = float(ed_row["HKJC Under"]) if pd.notna(ed_row["HKJC Under"]) else np.nan
-                        st.session_state["hkjc_inputs"][ev_id] = {
-                            "line": ln_v,
-                            "over": ov_v,
-                            "under": un_v,
-                            "manual": bool(has_manual_odds),
-                        }
-                        if db_ok and has_manual_odds and ev_id in fx_by_id:
-                            tfx = fx_by_id[ev_id]
-                            tfx_lg = fx_league_by_id.get(ev_id, tfx.get("league", "EPL"))
-                            mk = make_match_key(tfx_lg, tfx["match_date"], tfx["home_team"], tfx["away_team"])
-                            pm_cache[mk] = {
-                                "line": ln_v,
-                                "over": None if pd.isna(ov_v) else ov_v,
-                                "under": None if pd.isna(un_v) else un_v,
-                                "match_date": tfx["match_date"],
-                                "home_team": tfx["home_team"],
-                                "away_team": tfx["away_team"],
-                                "league": tfx_lg,
-                                "updated_hkt": now_str,
-                            }
-                            pm_dirty = True
-                    if pm_dirty:
-                        save_hkjc_prematch_cache(pm_cache, now_str)
-                    st.rerun()
-        else:
-            b2, b3 = st.columns([2.2, 1.4])
-
-        with b2:
-            if st.button(
-                f"Record {len(recordable_picks)} Verified +EV Pick(s)",
-                type="primary" if slate_mode == "View (Copyable)" else "secondary",
-                width="stretch",
-                disabled=len(recordable_picks) == 0,
-            ):
-                existing, load_err = load_bets()
-                if load_err:
-                    st.warning(load_err)
-                new_picks = [p for p in recordable_picks if not bet_exists(existing, p)]
-                skipped = len(recordable_picks) - len(new_picks)
-                if new_picks:
-                    cnt, msg = insert_bets(new_picks)
-                    if cnt > 0:
-                        st.success(f"{msg} (Skipped {skipped} duplicate(s).)")
-                    else:
-                        st.error(msg)
-                else:
-                    st.info(f"All {len(recordable_picks)} pick(s) are already in your ledger.")
-        with b3:
-            if st.button("Reset to Auto HKJC Odds", width="stretch"):
-                for ev_id in event_ids:
-                    st.session_state["hkjc_inputs"].pop(ev_id, None)
-                _auto_hydrate_hkjc_odds(team_stats, custom_query=hkjc_gql_query, force=True)
-                st.rerun()
-
-        if actionable_cards:
-            st.markdown(f"#### 🎯 Color-Coded Actionable +EV Plays ({len(actionable_cards)})")
-            df_act = pd.DataFrame(actionable_cards).sort_values("Best EV %", ascending=False).reset_index(drop=True)
-            render_copyable_table(
-                df_act,
-                formatters={
-                    "HKJC Odds": _num_fmt(2),
-                    "Model P %": _num_fmt(1, suffix="%"),
-                    "Best EV %": _num_fmt(2, suffix="%", signed=True),
-                    "Even Stake": _num_fmt(0, prefix="$"),
-                    "Conf Stake": _num_fmt(0, prefix="$"),
-                },
-                col_styles={
-                    "HO 20% Win%": "white-space:nowrap;",
-                    "HO Sim ROI": "white-space:nowrap;",
-                    "HKJC vs BE": "white-space:nowrap;",
-                },
-                row_style_fn=_ev_action_row_css,
+            slate_mode = st.radio(
+                "Slate Table Mode",
+                ["View (Copyable)", "Edit HKJC Odds"],
+                horizontal=True,
+                label_visibility="collapsed",
+                key="slate_mode_multi",
             )
 
-        # Cached daily EU/Pinnacle corner-odds scan results (0 API credits)
-        cached_scans = [
-            s for s in st.session_state.get("daily_corner_scans", [])
-            if isinstance(s, dict) and s.get("league") in selected_leagues
-        ]
-        cached_scans.sort(key=lambda s: str(s.get("kickoff_hkt") or ""))
-        if cached_scans:
-            with st.expander(
-                f"🤖 Daily GitHub Auto-Scan Corner Results ({len(cached_scans)} match(es), 0 credits)",
-                expanded=True,
-            ):
-                cs_rows = []
-                for s in cached_scans:
-                    bp = s.get("best_play") or {}
-                    play_str = (
-                        f"{bp.get('bet_side')} {bp.get('line')} @ {bp.get('odds'):.2f} ({bp.get('source', 'EU')})"
-                        if bp
-                        else "—"
-                    )
-                    cs_rows.append({
-                        "Kickoff (HKT)": s.get("kickoff_hkt", "—"),
-                        "League": s.get("league", "—"),
-                        "Match": f"{s.get('home_team', '')} vs {s.get('away_team', '')}",
-                        "Exp Total": s.get("mu_total"),
-                        "κ̂": s.get("kappa"),
-                        "Decision": s.get("decision", "—"),
-                        "EU Best Play": play_str,
-                        "EV %": bp.get("model_ev_pct") if bp else np.nan,
-                        "Model P %": bp.get("model_prob") if bp else np.nan,
-                        "Holdout Ref": s.get("holdout_worth", "—"),
-                    })
+            edited_slate = None
+            if slate_mode == "View (Copyable)":
                 render_copyable_table(
-                    pd.DataFrame(cs_rows),
+                    df_slate[display_cols],
                     formatters={
+                        "TG": _num_fmt(2),
+                        "SUP": _num_fmt(2, signed=True),
                         "Exp Total": _num_fmt(2),
-                        "κ̂": _num_fmt(1),
-                        "EV %": _num_fmt(2, suffix="%", signed=True),
-                        "Model P %": _num_fmt(1, suffix="%"),
+                        "Comb Shots/G": _num_fmt(1),
+                        "HKJC Line": _num_fmt(1),
+                        "HKJC Over": _num_fmt(2),
+                        "HKJC Under": _num_fmt(2),
+                        "Best EV %": _num_fmt(2, suffix="%", signed=True),
+                        "Even Stake": _num_fmt(0, prefix="$"),
+                        "Conf Stake": _num_fmt(0, prefix="$"),
+                    },
+                    col_styles={
+                        "Kickoff (HKT)": "white-space:nowrap;",
+                        "League": "white-space:nowrap;",
+                        "Exp Total": "white-space:nowrap;",
+                        "HO 20% Win%": "white-space:nowrap;",
+                        "HO Sim ROI": "white-space:nowrap;",
+                        "HKJC vs BE": "white-space:nowrap;",
                     },
                 )
+            else:
+                edited_slate = st.data_editor(
+                    df_slate[display_cols],
+                    width="stretch",
+                    hide_index=True,
+                    disabled=disabled_cols,
+                    column_config={
+                        "TG": st.column_config.NumberColumn("TG", format="%.2f"),
+                        "SUP": st.column_config.NumberColumn("SUP", format="%+.2f"),
+                        "Exp Total": st.column_config.NumberColumn("Exp Total", format="%.2f"),
+                        "HKJC Line": st.column_config.NumberColumn("HKJC Line", min_value=5.5, max_value=16.5, step=0.5, format="%.1f"),
+                        "HKJC Over": st.column_config.NumberColumn("HKJC Over", min_value=1.01, max_value=15.0, step=0.01, format="%.2f"),
+                        "HKJC Under": st.column_config.NumberColumn("HKJC Under", min_value=1.01, max_value=15.0, step=0.01, format="%.2f"),
+                        "Best EV %": st.column_config.NumberColumn("Best EV %", format="%+.2f%%"),
+                        "Even Stake": st.column_config.NumberColumn("Even Stake", format="$%.0f"),
+                        "Conf Stake": st.column_config.NumberColumn("Conf Stake", format="$%.0f"),
+                    },
+                    key="slate_editor_multi",
+                )
+
+            if slate_mode == "Edit HKJC Odds":
+                b1, b2, b3 = st.columns([1.8, 2.2, 1.4])
+                with b1:
+                    if st.button("Apply HKJC Odds & Recalculate EV", type="primary", width="stretch"):
+                        ed_reset = edited_slate.reset_index(drop=True)
+                        fx_by_id = {f["event_id"]: f for f in fixtures}
+                        pm_cache = load_hkjc_prematch_cache() if db_ok else {}
+                        pm_dirty = False
+                        now_str = now_hkt().strftime("%Y-%m-%d %H:%M HKT")
+                        for ev_id, (_, ed_row) in zip(event_ids, ed_reset.iterrows()):
+                            has_manual_odds = pd.notna(ed_row["HKJC Over"]) or pd.notna(ed_row["HKJC Under"])
+                            ln_v = float(ed_row["HKJC Line"]) if pd.notna(ed_row["HKJC Line"]) else 9.5
+                            ov_v = float(ed_row["HKJC Over"]) if pd.notna(ed_row["HKJC Over"]) else np.nan
+                            un_v = float(ed_row["HKJC Under"]) if pd.notna(ed_row["HKJC Under"]) else np.nan
+                            st.session_state["hkjc_inputs"][ev_id] = {
+                                "line": ln_v,
+                                "over": ov_v,
+                                "under": un_v,
+                                "manual": bool(has_manual_odds),
+                            }
+                            if db_ok and has_manual_odds and ev_id in fx_by_id:
+                                tfx = fx_by_id[ev_id]
+                                tfx_lg = fx_league_by_id.get(ev_id, tfx.get("league", "EPL"))
+                                mk = make_match_key(tfx_lg, tfx["match_date"], tfx["home_team"], tfx["away_team"])
+                                pm_cache[mk] = {
+                                    "line": ln_v,
+                                    "over": None if pd.isna(ov_v) else ov_v,
+                                    "under": None if pd.isna(un_v) else un_v,
+                                    "match_date": tfx["match_date"],
+                                    "home_team": tfx["home_team"],
+                                    "away_team": tfx["away_team"],
+                                    "league": tfx_lg,
+                                    "updated_hkt": now_str,
+                                }
+                                pm_dirty = True
+                        if pm_dirty:
+                            save_hkjc_prematch_cache(pm_cache, now_str)
+                        st.rerun()
+            else:
+                b2, b3 = st.columns([2.2, 1.4])
+
+            with b2:
+                if st.button(
+                    f"Record {len(recordable_picks)} Verified +EV Pick(s)",
+                    type="primary" if slate_mode == "View (Copyable)" else "secondary",
+                    width="stretch",
+                    disabled=len(recordable_picks) == 0,
+                ):
+                    existing, load_err = load_bets()
+                    if load_err:
+                        st.warning(load_err)
+                    new_picks = [p for p in recordable_picks if not bet_exists(existing, p)]
+                    skipped = len(recordable_picks) - len(new_picks)
+                    if new_picks:
+                        cnt, msg = insert_bets(new_picks)
+                        if cnt > 0:
+                            st.success(f"{msg} (Skipped {skipped} duplicate(s).)")
+                        else:
+                            st.error(msg)
+                    else:
+                        st.info(f"All {len(recordable_picks)} pick(s) are already in your ledger.")
+            with b3:
+                if st.button("Reset to Auto HKJC Odds", width="stretch"):
+                    for ev_id in event_ids:
+                        st.session_state["hkjc_inputs"].pop(ev_id, None)
+                    _auto_hydrate_hkjc_odds(team_stats, custom_query=hkjc_gql_query, force=True)
+                    st.rerun()
 
         st.markdown("---")
         with st.expander(
