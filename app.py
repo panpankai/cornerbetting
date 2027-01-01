@@ -756,7 +756,7 @@ with tab_slate:
         )
     else:
         slate_rows = []
-        recordable_picks = []
+        pick_by_ev: dict[str, dict] = {}
 
         for fx_lg, fx, _ in fixtures_with_lg:
             ev_id = fx["event_id"]
@@ -856,10 +856,13 @@ with tab_slate:
                 ko_disp = f"{ko_disp} ({live_badge_by_ev[ev_id]}{c_part})"
 
             ho_sim_roi_val = ho_info["ho_sim_roi"] if ho_info is not None else np.nan
+            is_verified_play = bool(staking["is_play"] and ho_info is not None and not is_live_match)
             slate_rows.append({
                 "event_id": ev_id,
                 "_ho_sim_roi": ho_sim_roi_val,
                 "_best_ev": best_ev,
+                "_is_verified_play": is_verified_play,
+                "_is_live": is_live_match,
                 "Kickoff (HKT)": ko_disp,
                 "League": fx_lg,
                 "Match": match_disp,
@@ -883,8 +886,8 @@ with tab_slate:
                 "Conf Stake": staking["conf_stake"],
             })
 
-            if staking["is_play"] and ho_info is not None and not is_live_match:
-                recordable_picks.append({
+            if best_side is not None and ho_info is not None:
+                pick_by_ev[ev_id] = {
                     "bet_source": "manual_hkjc",
                     "match_key": make_match_key(fx_lg, fx["match_date"], h_team, a_team),
                     "match_date": fx["match_date"],
@@ -902,11 +905,11 @@ with tab_slate:
                     "sup": round(sup, 2),
                     "confidence_tier": staking["confidence_tier"],
                     "kelly_pct": staking["kelly_pct"],
-                    "flat_stake": staking["flat_stake"],
+                    "flat_stake": staking["flat_stake"] if staking["is_play"] else round(float(flat_unit), 2),
                     "conf_stake": staking["conf_stake"],
                     "status": "Pending",
                     "notes": f"HKJC Slate ({fx['odds_source']}) [{model_tag}] | H {pred['mu_home']:.2f}/A {pred['mu_away']:.2f} | {ho_info['worth_short']}",
-                })
+                }
 
         total_before_filter = len(slate_rows)
         filtered_rows = []
@@ -934,19 +937,22 @@ with tab_slate:
             disabled_cols = [c for c in display_cols if c not in editable_cols]
 
             st.caption(
-                "Compare **Fair 9.5 / 10.5 (O/U)** against HKJC's board. **View (Copyable)** renders plain HTML so `Ctrl+A` "
-                "or dragging copies headers & rows directly; switch to **Edit HKJC Odds** to type lines/odds manually. (`*` = league-average fallback.)"
+                "Compare **Fair 9.5 / 10.5 (O/U)** against HKJC's board. **View (Copyable)** copies cleanly with `Ctrl+A`; "
+                "switch to **Select & Edit Odds (Checkboxes)** for Gmail-style `Select All` / per-match checkboxes & inline HKJC editing. (`*` = league-average fallback.)"
             )
 
             slate_mode = st.radio(
                 "Slate Table Mode",
-                ["View (Copyable)", "Edit HKJC Odds"],
+                ["View (Copyable)", "Select & Edit Odds (Checkboxes)"],
                 horizontal=True,
                 label_visibility="collapsed",
                 key="slate_mode_multi",
             )
 
             edited_slate = None
+            picks_to_record: list[dict] = []
+            skipped_no_odds = 0
+
             if slate_mode == "View (Copyable)":
                 render_copyable_table(
                     df_slate[display_cols],
@@ -971,13 +977,36 @@ with tab_slate:
                         "HKJC vs BE": "white-space:nowrap;",
                     },
                 )
+                # Record currently displayed filtered matches (all displayed w/ HKJC odds if filtered; else displayed +EV plays)
+                if only_pos_sim_roi or only_pos_best_ev:
+                    picks_to_record = [
+                        pick_by_ev[_r["event_id"]]
+                        for _r in filtered_rows
+                        if _r["event_id"] in pick_by_ev and not _r["_is_live"]
+                    ]
+                    rec_btn_label = f"Record {len(picks_to_record)} Displayed Match(es)"
+                else:
+                    picks_to_record = [
+                        pick_by_ev[_r["event_id"]]
+                        for _r in filtered_rows
+                        if _r["event_id"] in pick_by_ev and _r["_is_verified_play"]
+                    ]
+                    rec_btn_label = f"Record {len(picks_to_record)} Displayed +EV Match(es)"
             else:
+                sel_all_shown = st.checkbox(
+                    f"Select All Shown ({len(filtered_rows)} match(es))",
+                    value=False,
+                    key="t1_sel_all_shown",
+                )
+                ed_in_df = df_slate[display_cols].copy().reset_index(drop=True)
+                ed_in_df.insert(0, "Sel?", bool(sel_all_shown))
                 edited_slate = st.data_editor(
-                    df_slate[display_cols],
+                    ed_in_df,
                     width="stretch",
                     hide_index=True,
                     disabled=disabled_cols,
                     column_config={
+                        "Sel?": st.column_config.CheckboxColumn("Sel?", default=False),
                         "TG": st.column_config.NumberColumn("TG", format="%.2f"),
                         "SUP": st.column_config.NumberColumn("SUP", format="%+.2f"),
                         "Exp Total": st.column_config.NumberColumn("Exp Total", format="%.2f"),
@@ -988,10 +1017,19 @@ with tab_slate:
                         "Even Stake": st.column_config.NumberColumn("Even Stake", format="$%.0f"),
                         "Conf Stake": st.column_config.NumberColumn("Conf Stake", format="$%.0f"),
                     },
-                    key="slate_editor_multi",
+                    key=f"slate_editor_multi_{int(sel_all_shown)}_{len(event_ids)}_{int(only_pos_sim_roi)}_{int(only_pos_best_ev)}",
                 )
+                ed_sel_mask = edited_slate["Sel?"].fillna(False).astype(bool).tolist()
+                for ev_id, is_chk in zip(event_ids, ed_sel_mask):
+                    if not is_chk:
+                        continue
+                    if ev_id in pick_by_ev:
+                        picks_to_record.append(pick_by_ev[ev_id])
+                    else:
+                        skipped_no_odds += 1
+                rec_btn_label = f"Record {len(picks_to_record)} Selected Match(es)"
 
-            if slate_mode == "Edit HKJC Odds":
+            if slate_mode != "View (Copyable)":
                 b1, b2, b3 = st.columns([1.8, 2.2, 1.4])
                 with b1:
                     if st.button("Apply HKJC Odds & Recalculate EV", type="primary", width="stretch"):
@@ -1034,24 +1072,25 @@ with tab_slate:
 
             with b2:
                 if st.button(
-                    f"Record {len(recordable_picks)} Verified +EV Pick(s)",
-                    type="primary" if slate_mode == "View (Copyable)" else "secondary",
+                    rec_btn_label,
+                    type="primary",
                     width="stretch",
-                    disabled=len(recordable_picks) == 0,
+                    disabled=len(picks_to_record) == 0,
                 ):
                     existing, load_err = load_bets()
                     if load_err:
                         st.warning(load_err)
-                    new_picks = [p for p in recordable_picks if not bet_exists(existing, p)]
-                    skipped = len(recordable_picks) - len(new_picks)
+                    new_picks = [p for p in picks_to_record if not bet_exists(existing, p)]
+                    skipped = len(picks_to_record) - len(new_picks)
                     if new_picks:
                         cnt, msg = insert_bets(new_picks)
                         if cnt > 0:
-                            st.success(f"{msg} (Skipped {skipped} duplicate(s).)")
+                            extra = f" Skipped {skipped_no_odds} without HKJC odds." if skipped_no_odds else ""
+                            st.success(f"{msg} (Skipped {skipped} duplicate(s).){extra}")
                         else:
                             st.error(msg)
                     else:
-                        st.info(f"All {len(recordable_picks)} pick(s) are already in your ledger.")
+                        st.info(f"All {len(picks_to_record)} match(es) are already in your ledger.")
             with b3:
                 if st.button("Reset to Auto HKJC Odds", width="stretch"):
                     for ev_id in event_ids:
