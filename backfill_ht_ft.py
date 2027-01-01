@@ -403,6 +403,21 @@ def main() -> int:
             )
             anc_src = str(getattr(row, "anchor_source", "") or "").strip()
             hkjc_flag = bool(getattr(row, "hkjc_logged", False)) if pd.notna(getattr(row, "hkjc_logged", False)) else False
+            # Keep pre_match_mu consistent with pre_match_mu_home + pre_match_mu_away on non-HKJC rows
+            if (
+                has_team_anchor_cols
+                and (not tm_mu_missing)
+                and (not mu_missing)
+                and (not hkjc_flag)
+            ):
+                _mu_sum = round(
+                    float(getattr(row, "pre_match_mu_home")) + float(getattr(row, "pre_match_mu_away")),
+                    2,
+                )
+                if abs(float(getattr(row, "pre_match_mu")) - _mu_sum) > 0.05 and not (sup_missing or refresh_eval_anchors):
+                    patches.append({"match_key": str(row.match_key), "pre_match_mu": _mu_sum})
+                    continue
+
             # Also refresh total mu/kappa whenever backfilling new HC+AC team anchors on eval_walk_forward rows
             can_refresh = (refresh_eval_anchors or tm_mu_missing) and (anc_src == "eval_walk_forward") and (not hkjc_flag)
 
@@ -431,6 +446,10 @@ def main() -> int:
                             patch_rec[col_k] = val_k
                     elif pd.isna(getattr(row, col_k, None)):
                         patch_rec[col_k] = val_k
+                if tm_mu_missing and anc.get("pre_match_mu_home") is not None and anc.get("pre_match_mu_away") is not None:
+                    patch_rec["pre_match_mu"] = round(
+                        float(anc["pre_match_mu_home"]) + float(anc["pre_match_mu_away"]), 2
+                    )
             if len(patch_rec) > 1:
                 patches.append(patch_rec)
         if patches:

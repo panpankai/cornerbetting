@@ -1166,7 +1166,7 @@ def render_tab_ht_validation(
             st.markdown(f"**4. 2H Corner-Level Big (b) / Small (s) Win Rates & Sim ROI% ({ht_val_label})**")
             vig_lbl_ht = st.radio(
                 "Synthetic Bookmaker Margin (for 2H Sim ROI%)",
-                ["7% (HKJC-like)", "9% (Live HKJC-like)", "5% (Pinnacle-like)"],
+                ["9% (Live HKJC-like)", "7% (Pre-Match HKJC)", "5% (Pinnacle-like)"],
                 horizontal=True,
                 key="tab5_vig_opt",
             )
@@ -1199,7 +1199,7 @@ def render_tab_ht_validation(
             },
         )
 
-        st.markdown("**Conditional 2H Dispersion (κ̂) — 2-Stage Residual MLE**")
+        st.markdown("**Conditional 2H Dispersion (κ̂) — 2-Stage Residual MLE (Total κ Capped at 42)**")
         render_copyable_table(
             ht_bundle["dispersion_table"],
             formatters={

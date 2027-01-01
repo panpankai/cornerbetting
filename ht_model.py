@@ -232,6 +232,9 @@ class Phase2HTCornerModel:
         "resid_1h_team": "1H Team Corner Pace Residual",
     }
 
+    MAX_ABS_LOG_ADJ = 0.55  # Caps extreme joint collisions (e.g. Trailing 2+ + Opp Red + Hot 1H) to [0.58x, 1.73x]
+    MAX_TOTAL_KAPPA_2H = 42.0  # Conservative 2H match-total dispersion cap to avoid over-tight tails on small Holdouts
+
     def __init__(self, l2_reg: float = 0.03):
         self.l2_reg = float(l2_reg)
         self.s_2h_: float = DEFAULT_EMPIRICAL_2H_SHARE
@@ -297,7 +300,8 @@ class Phase2HTCornerModel:
             beta = params[:-1]
             log_k = float(np.clip(params[-1], np.log(2.5), np.log(50.0)))
             k = math.exp(log_k)
-            eta = np.clip(offset + X @ beta, -2.5, 3.2)
+            adj = np.clip(X @ beta, -self.MAX_ABS_LOG_ADJ, self.MAX_ABS_LOG_ADJ)
+            eta = np.clip(offset + adj, -2.5, 3.2)
             mu = np.exp(eta)
             ll = (
                 gammaln(y + k)
@@ -327,7 +331,7 @@ class Phase2HTCornerModel:
         # Stage 2: Residual MLE for conditional 2H match-total dispersion kappa_2h_total
         lam_h, lam_a, lam_tot = self.predict_df(df_train)
         y_tot = df_train["sh_total_corners"].to_numpy(dtype=float)
-        self.kappa_total_ = _fit_nb_kappa_mle(y_tot, lam_tot, low=6.0, high=80.0)
+        self.kappa_total_ = _fit_nb_kappa_mle(y_tot, lam_tot, low=6.0, high=self.MAX_TOTAL_KAPPA_2H)
         # Re-polish team kappa with fixed beta
         y_tm = np.concatenate([
             df_train["sh_home_corners"].to_numpy(dtype=float),
@@ -342,7 +346,8 @@ class Phase2HTCornerModel:
             empty = np.array([], dtype=float)
             return empty, empty, empty
         X, offset, _ = self._build_stacked_arrays(df, self.s_2h_)
-        eta = np.clip(offset + X @ self.beta_, -2.5, 3.2)
+        adj = np.clip(X @ self.beta_, -self.MAX_ABS_LOG_ADJ, self.MAX_ABS_LOG_ADJ)
+        eta = np.clip(offset + adj, -2.5, 3.2)
         lam = np.exp(eta)
         lam_h = lam[:n]
         lam_a = lam[n:]
@@ -381,7 +386,8 @@ class Phase2HTCornerModel:
             else:
                 f_res = 0.0
             x_vec = np.array([1.0, f_trail, f_lead, f_red, f_res], dtype=float)
-            eta = float(np.clip(off + float(np.dot(x_vec, self.beta_)), -2.5, 3.2))
+            adj = float(np.clip(float(np.dot(x_vec, self.beta_)), -self.MAX_ABS_LOG_ADJ, self.MAX_ABS_LOG_ADJ))
+            eta = float(np.clip(off + adj, -2.5, 3.2))
             out_lam.append(math.exp(eta))
 
         lam_h, lam_a = out_lam[0], out_lam[1]
@@ -613,7 +619,7 @@ def _train_phase2_ht_bundle_impl(df_ht: pd.DataFrame) -> dict:
         df_train["sh_total_corners"].to_numpy(dtype=float),
         neut_train,
         low=6.0,
-        high=80.0,
+        high=Phase2HTCornerModel.MAX_TOTAL_KAPPA_2H,
     )
 
     # Production model fitted on 100% of verified anchored rows (for live Tab 2 scoring)
