@@ -1458,37 +1458,6 @@ with tab_slate:
                         else:
                             st.error(msg)
 
-    st.markdown("---")
-    st.markdown("#### 📊 Win Rates Across Corner Levels (Big / Small — W/N % | Break-Even Odds)")
-    if "t1_be_league" not in st.session_state or st.session_state["t1_be_league"] not in all_leagues_list:
-        st.session_state["t1_be_league"] = all_leagues_list[0]
-    be_cols = st.columns(len(all_leagues_list))
-    for i_lg, lg_btn in enumerate(all_leagues_list):
-        is_cur_be = (st.session_state["t1_be_league"] == lg_btn)
-        if be_cols[i_lg].button(
-            lg_btn,
-            type="primary" if is_cur_be else "secondary",
-            width="stretch",
-            key=f"t1_be_btn_{lg_btn}",
-        ):
-            st.session_state["t1_be_league"] = lg_btn
-            st.rerun()
-
-    be_active_lg = st.session_state["t1_be_league"]
-    cl_key, cl_label = _validation_slice_checkboxes("t1_cl_bottom")
-    if cl_key is None:
-        st.info("Tick **Train (50%)**, **Holdout (20% Unseen)**, or both to view win rates.")
-    else:
-        cl_map = {
-            "train": bundle["corner_level_train"],
-            "holdout": bundle["corner_level_holdout"],
-            "combined": bundle["corner_level_combined"],
-        }
-        cl_lg = cl_map[cl_key]
-        cl_lg = cl_lg[cl_lg["League"] == be_active_lg].drop(columns=["League"]).reset_index(drop=True)
-        st.caption(f"Showing **{be_active_lg}** — {cl_label}")
-        render_copyable_table(cl_lg, formatters={"Line": _num_fmt(1)})
-
 
 # ============================================================
 # TAB 3: BET LEDGER, AUTO-SETTLEMENT & CORNER DRIVER ANALYTICS
