@@ -10,7 +10,7 @@ from scipy.special import gammaln
 from scipy.stats import nbinom
 
 from ht_ft import DEFAULT_EMPIRICAL_2H_SHARE
-from model import PolyUNegBinCornerModel, calculate_ev, calculate_staking
+from model import PolyUNegBinCornerModel, calculate_ev, calculate_staking, grade_bet_outcome
 
 
 # ============================================================
@@ -1004,4 +1004,172 @@ def price_live_ht_fixture(
         "signal": signal,
         "staking": staking,
         "ladder": ladder,
+    }
+
+
+# ============================================================
+# 6. Real Live HKJC Half-Time ROI% Grader (ROI Gate: 0 -> 100)
+# ============================================================
+
+def evaluate_real_hkjc_ht_roi(
+    df_ht: pd.DataFrame,
+    ht_bundle: dict,
+    min_ev_pct: float = 3.0,
+    flat_unit: float = 100.0,
+) -> dict:
+    """
+    Grade Phase 2 Half-Time model against REAL logged live HKJC CHL odds in `match_ht_ft_stats`
+    once ESPN has verified FT corners (`split_verified = True`).
+    Uses strictly causal `val_model` (Train 70% only) whenever the match date is after `train_date_max`
+    to prevent in-sample peeking.
+    """
+    empty_res = {
+        "logged_total": 0,
+        "settled_n": 0,
+        "pending_n": 0,
+        "avg_margin_pct": np.nan,
+        "summary_df": pd.DataFrame(),
+        "matches_df": pd.DataFrame(),
+    }
+    if df_ht is None or df_ht.empty or "hkjc_logged" not in df_ht.columns:
+        return empty_res
+
+    logged_df = df_ht[df_ht["hkjc_logged"].fillna(False).astype(bool)].copy()
+    logged_total = len(logged_df)
+    if logged_total == 0:
+        return empty_res
+
+    if not ht_bundle.get("ready"):
+        return {**empty_res, "logged_total": logged_total, "pending_n": logged_total}
+
+    clean_all = prepare_ht_training_frame(logged_df)
+    if clean_all.empty:
+        return {**empty_res, "logged_total": logged_total, "pending_n": logged_total}
+
+    for col in ("ht_hkjc_line", "ht_hkjc_over", "ht_hkjc_under"):
+        if col in clean_all.columns:
+            clean_all[col] = pd.to_numeric(clean_all[col], errors="coerce")
+        else:
+            clean_all[col] = np.nan
+
+    valid_odds = clean_all["ht_hkjc_line"].notna() & (
+        (clean_all["ht_hkjc_over"] > 1.0) | (clean_all["ht_hkjc_under"] > 1.0)
+    )
+    sub = clean_all[valid_odds].copy()
+    if sub.empty:
+        return {**empty_res, "logged_total": logged_total, "pending_n": logged_total}
+
+    val_model: Phase2HTCornerModel = ht_bundle["val_model"]
+    prod_model: Phase2HTCornerModel = ht_bundle["prod_model"]
+    train_cut_date = str(ht_bundle.get("train_date_max") or "")
+
+    margins = []
+    match_rows = []
+    for row in sub.itertuples(index=False):
+        dt_s = str(getattr(row, "match_date_utc", ""))[:10]
+        # Prefer out-of-sample val_model for matches after Train 70% cutoff
+        m_use = val_model if (not train_cut_date or dt_s > train_cut_date) else prod_model
+
+        pred = m_use.predict_single_ht(
+            pre_mu_home=float(row.pre_match_mu_home),
+            pre_mu_away=float(row.pre_match_mu_away),
+            ht_home_goals=int(row.ht_home_goals),
+            ht_away_goals=int(row.ht_away_goals),
+            ht_home_corners=int(row.ht_home_corners),
+            ht_away_corners=int(row.ht_away_corners),
+            ht_home_red=int(getattr(row, "red_1h_h", 0) or 0),
+            ht_away_red=int(getattr(row, "red_1h_a", 0) or 0),
+        )
+        c1_tot = int(row.ht_home_corners) + int(row.ht_away_corners)
+        ft_tot = int(row.ft_home_corners) + int(row.ft_away_corners)
+        ln_ft = float(row.ht_hkjc_line)
+        ov = float(row.ht_hkjc_over) if pd.notna(row.ht_hkjc_over) and float(row.ht_hkjc_over) > 1.0 else np.nan
+        un = float(row.ht_hkjc_under) if pd.notna(row.ht_hkjc_under) and float(row.ht_hkjc_under) > 1.0 else np.nan
+        if pd.notna(ov) and pd.notna(un):
+            margins.append(((1.0 / ov) + (1.0 / un) - 1.0) * 100.0)
+
+        ln_rem = ln_ft - float(c1_tot)
+        if ln_rem < 0.0:
+            p_o, p_u, p_push = 1.0, 0.0, 0.0
+        else:
+            p_o, p_u, p_push, _, _ = PolyUNegBinCornerModel.fair_odds_for_line(
+                pred["lam_2h_total"], pred["kappa_2h_total"], max(0.0, ln_rem)
+            )
+        ev_o = calculate_ev(p_o, ov, p_push) if pd.notna(ov) else np.nan
+        ev_u = calculate_ev(p_u, un, p_push) if pd.notna(un) else np.nan
+        if pd.notna(ev_o) and (pd.isna(ev_u) or ev_o >= ev_u):
+            side, best_ev, best_p, odds = "Over", ev_o, p_o, ov
+        elif pd.notna(ev_u):
+            side, best_ev, best_p, odds = "Under", ev_u, p_u, un
+        else:
+            continue
+
+        gr = grade_bet_outcome(side, ln_ft, ft_tot, odds, flat_unit, flat_unit)
+        match_rows.append({
+            "Date": dt_s,
+            "League": str(row.league),
+            "Match": f"{row.home_team} vs {row.away_team}",
+            "HT Score": f"{int(row.ht_home_goals)}-{int(row.ht_away_goals)}",
+            "1H C": c1_tot,
+            "FT C": ft_tot,
+            "Proj FT": round(c1_tot + pred["lam_2h_total"], 2),
+            "HKJC Line": round(ln_ft, 2),
+            "Pick": f"{side} {ln_ft:.1f}",
+            "Odds": round(odds, 2),
+            "Model P%": round(best_p * 100.0, 1),
+            "EV %": round(best_ev, 2),
+            "Status": gr["status"],
+            "Flat P/L": round(float(gr["flat_pnl"]), 2),
+        })
+
+    if not match_rows:
+        return {**empty_res, "logged_total": logged_total, "pending_n": logged_total}
+
+    mdf = pd.DataFrame(match_rows).sort_values(["Date", "League", "Match"], ascending=[False, True, True]).reset_index(drop=True)
+
+    def _agg_slice(lbl: str, df_s: pd.DataFrame) -> dict:
+        if df_s.empty:
+            return {
+                "Bucket": lbl,
+                "Bets": 0,
+                "W-L-P": "0-0-0",
+                "Win %": "—",
+                "Avg Odds": np.nan,
+                "Avg EV %": np.nan,
+                "Flat P/L": 0.0,
+                "Flat ROI %": np.nan,
+            }
+        w = int((df_s["Status"] == "Win").sum())
+        l = int((df_s["Status"] == "Loss").sum())
+        p = int((df_s["Status"] == "Push").sum())
+        staked = float(len(df_s)) * float(flat_unit)
+        pnl = float(df_s["Flat P/L"].sum())
+        wr = (w / max(w + l, 1)) * 100.0
+        return {
+            "Bucket": lbl,
+            "Bets": len(df_s),
+            "W-L-P": f"{w}-{l}-{p}",
+            "Win %": f"{wr:.1f}%",
+            "Avg Odds": round(float(df_s["Odds"].mean()), 2),
+            "Avg EV %": round(float(df_s["EV %"].mean()), 2),
+            "Flat P/L": round(pnl, 2),
+            "Flat ROI %": round((pnl / staked) * 100.0, 2) if staked > 0 else np.nan,
+        }
+
+    core_non_epl = mdf["League"].isin(["La Liga", "Serie A", "Bundesliga"])
+    summary_rows = [
+        _agg_slice("All Settled Live HKJC (Best Side)", mdf),
+        _agg_slice("Positive Edge (EV > 0%)", mdf[mdf["EV %"] > 0.0]),
+        _agg_slice(f"Actionable +EV ≥ {min_ev_pct:.1f}%", mdf[mdf["EV %"] >= float(min_ev_pct)]),
+        _agg_slice("High-Edge +EV ≥ 6.0%", mdf[mdf["EV %"] >= 6.0]),
+        _agg_slice(f"Core Non-EPL +EV ≥ {min_ev_pct:.1f}%", mdf[core_non_epl & (mdf["EV %"] >= float(min_ev_pct))]),
+    ]
+
+    return {
+        "logged_total": logged_total,
+        "settled_n": len(mdf),
+        "pending_n": max(0, logged_total - len(mdf)),
+        "avg_margin_pct": round(float(np.mean(margins)), 2) if margins else np.nan,
+        "summary_df": pd.DataFrame(summary_rows),
+        "matches_df": mdf,
     }

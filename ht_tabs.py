@@ -21,6 +21,7 @@ from ht_ft import (
 )
 from ht_model import (
     build_ht_corner_level_tables,
+    evaluate_real_hkjc_ht_roi,
     price_live_ht_fixture,
 )
 from model import (
@@ -1075,6 +1076,47 @@ def render_tab_ht_validation(
         "Empirical" if verified_n >= 50 else "Default 55%",
     )
     g4.metric("Phase 2 Stat Gate", gate_lbl, "Holdout vs Neutral 2H")
+
+    # Real Live HKJC Half-Time ROI% Tracker (ROI Gate: 0 -> 100)
+    real_roi = evaluate_real_hkjc_ht_roi(df_ht, ht_bundle, min_ev_pct=3.0)
+    st.markdown("---")
+    st.markdown(f"**0. Real Live HKJC Half-Time ROI% Audit (ROI Gate: {hkjc_logged_n} / 100)**")
+    if real_roi["settled_n"] == 0:
+        st.info(
+            f"**{hkjc_logged_n} logged / 0 settled** live HKJC Half-Time snapshots so far. "
+            "Your automated 10-min GitHub poller (`11:00–22:50 UTC`, 0 API credits) captures live HKJC `HALFTIME` odds "
+            "across La Liga, Serie A, Bundesliga & EPL, and ESPN auto-settles FT corners right after full time. "
+            "Real Live HKJC ROI% will populate here automatically as soon as the first snapshot settles."
+        )
+    else:
+        avg_m_txt = f"{real_roi['avg_margin_pct']:.2f}%" if pd.notna(real_roi["avg_margin_pct"]) else "—"
+        st.caption(
+            f"Graded strictly against **real live HKJC Half-Time CHL odds** settled by official ESPN FT corners "
+            f"(**{real_roi['settled_n']}** settled, **{real_roi['pending_n']}** pending FT sync · "
+            f"Measured HKJC Live Margin: **{avg_m_txt}** · Out-of-sample `Val 70%` weights applied post-train cutoff)."
+        )
+        render_copyable_table(
+            real_roi["summary_df"],
+            formatters={
+                "Avg Odds": num_fmt(2),
+                "Avg EV %": num_fmt(2, suffix="%", signed=True),
+                "Flat P/L": num_fmt(2, prefix="$", signed=True),
+                "Flat ROI %": num_fmt(2, suffix="%", signed=True),
+            },
+        )
+        with st.expander(f"Settled Live HKJC Snapshot Log ({real_roi['settled_n']} match(es))", expanded=False):
+            render_copyable_table(
+                real_roi["matches_df"],
+                formatters={
+                    "Proj FT": num_fmt(2),
+                    "HKJC Line": num_fmt(1),
+                    "Odds": num_fmt(2),
+                    "Model P%": num_fmt(1, suffix="%"),
+                    "EV %": num_fmt(2, suffix="%", signed=True),
+                    "Flat P/L": num_fmt(2, prefix="$", signed=True),
+                },
+            )
+    st.markdown("---")
 
     if not ht_bundle.get("ready"):
         st.info(ht_bundle.get("reason", "Not enough anchored verified HT/FT rows yet to run Train/Holdout validation."))

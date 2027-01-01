@@ -1,0 +1,39 @@
+name: 10-Min Live HKJC Half-Time Snapshot (0 Credits)
+
+on:
+  schedule:
+    # Runs every 10 minutes during Big Five football hours (11:00-22:50 UTC, all 7 days).
+    # Zero pip install (Python 3 stdlib only, ~6s/run), 0 Odds API credits.
+    # Captures exact live HKJC HALFTIME CHL lines & odds into Supabase match_ht_ft_stats.
+    - cron: "*/10 11-22 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Test HKJC connectivity without writing to Supabase (true/false)"
+        required: false
+        default: "false"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hkjc-ht-live-snapshot
+  cancel-in-progress: false
+
+jobs:
+  capture-ht-hkjc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Capture live HKJC Half-Time CHL odds (zero-pip, 0 credits)
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          HT_LEAGUES: "La Liga,Serie A,Bundesliga,EPL"
+          HKJC_SUSPENDED_RETRY_SEC: "25"
+          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+        run: python3 hkjc_ht_live_snapshot.py
