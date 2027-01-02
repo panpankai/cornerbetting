@@ -28,6 +28,7 @@ from ht_ft import (
 )
 from ht_model import train_phase2_ht_bundle
 from ht_tabs import render_tab_ht_live, render_tab_ht_validation
+from near_closing_auto_scan import pick_best_recordable_play, recover_missed_matches_from_cache
 from model import (
     HKT_TZ,
     LEAGUE_CONFIG,
@@ -2131,6 +2132,151 @@ with tab_ledger:
                         f"0 bets settled ({still_pending} still pending). Neither football-data.co.uk nor ESPN "
                         "has completed corner stats for these matches yet — or enter actual corners manually below."
                     )
+
+    with st.expander(
+        "♻️ Recover Missed Matches from Cached Pre-Match Odds (0 Credits)",
+        expanded=bool(st.session_state.get("t3_recover_report")),
+    ):
+        st.caption(
+            "Scans Supabase's 7-day pre-match caches (**Pinnacle/EU `corner_scans`** & frozen **HKJC Pre-Match CHL**) "
+            "to recover and auto-settle any finished Big Five matches missed during GitHub cron delays. "
+            "Only uses **real cached pre-match corner odds** — never invents synthetic odds."
+        )
+        if st.button(
+            "Scan & Recover Missed Matches (Last 7 Days, 0 Credits)",
+            width="stretch",
+            key="t3_recover_missed_btn",
+        ):
+            with st.spinner("Scanning Supabase pre-match caches & verifying finished results..."):
+                snap_rec, _ = load_scan_snapshot()
+                pm_rec = load_hkjc_prematch_cache()
+                df_ht_rec, _ = load_ht_ft_stats(limit=500)
+                rec_out = recover_missed_matches_from_cache(
+                    existing_df=df_bets,
+                    snap=snap_rec,
+                    pm_cache=pm_rec,
+                    df_ht=df_ht_rec,
+                    bundle=bundle,
+                    model=model,
+                    encoder=encoder,
+                    team_stats=team_stats,
+                    league_defaults=league_defaults,
+                    min_ev_threshold=min_ev_threshold,
+                    flat_unit=flat_unit,
+                    bankroll=bankroll,
+                    sizing_mode=sizing_mode,
+                    days_back=7,
+                )
+                ins_cnt, ins_msg = 0, ""
+                if rec_out["records_to_insert"]:
+                    ins_cnt, ins_msg = insert_bets(rec_out["records_to_insert"])
+                st.session_state["t3_recover_report"] = {
+                    "ins_cnt": ins_cnt,
+                    "ins_msg": ins_msg,
+                    "recovered_labels": rec_out["recovered_labels"],
+                    "uncached_missed": rec_out["uncached_missed"],
+                }
+                if ins_cnt > 0:
+                    st.rerun()
+
+        rep = st.session_state.get("t3_recover_report")
+        if rep:
+            if rep.get("recovered_labels"):
+                st.success(f"Recovered & settled {len(rep['recovered_labels'])} missed match(es) ({rep.get('ins_msg', '')}):")
+                for lbl in rep["recovered_labels"]:
+                    st.markdown(f"- {lbl}")
+            else:
+                st.info("0 additional finished matches had cached pre-match corner odds waiting in Supabase.")
+
+            uncached = rep.get("uncached_missed") or []
+            if uncached:
+                st.warning(
+                    f"**{len(uncached)} finished match(es)** in the last 7 days had **no pre-match corner odds cached** "
+                    "in Supabase (skipped so fake odds never pollute your ledger). "
+                    "If you have the real pre-match HKJC/Pinnacle line & odds, you can optionally backfill one below:"
+                )
+                opts = [
+                    f"{u['match_date']} | {u['league']} | {u['home_team']} vs {u['away_team']} "
+                    f"(Pre μ {u['mu_total']:.2f}, Actual {u['actual_total_corners']}c)"
+                    for u in uncached
+                ]
+                sel_u_idx = st.selectbox(
+                    "Uncached missed match",
+                    range(len(uncached)),
+                    format_func=lambda i: opts[i],
+                    key="t3_uncached_sel",
+                )
+                u_sel = uncached[sel_u_idx]
+                uc1, uc2, uc3, uc4 = st.columns([1.2, 1.2, 1.2, 1.8])
+                with uc1:
+                    u_ln = st.number_input(
+                        "Pre-Match Line", 6.5, 14.5,
+                        round(math.floor(float(u_sel["mu_total"])) + 0.5, 1), 0.5,
+                        key=f"t3_u_ln_{sel_u_idx}",
+                    )
+                with uc2:
+                    u_ov = st.number_input("Over Odds", 1.05, 10.0, 1.85, 0.01, key=f"t3_u_ov_{sel_u_idx}")
+                with uc3:
+                    u_un = st.number_input("Under Odds", 1.05, 10.0, 1.85, 0.01, key=f"t3_u_un_{sel_u_idx}")
+                with uc4:
+                    st.markdown("<div style='height:27px'></div>", unsafe_allow_html=True)
+                    if st.button("Add & Auto-Settle Match", type="primary", width="stretch", key="t3_u_add_btn"):
+                        play_u = pick_best_recordable_play(
+                            float(u_sel["mu_total"]),
+                            float(u_sel["kappa"]),
+                            {float(u_ln): {"over": float(u_ov), "under": float(u_un), "source": "Manual Backfill"}},
+                            min_ev_threshold=min_ev_threshold,
+                            flat_unit=flat_unit,
+                            bankroll=bankroll,
+                            sizing_mode=sizing_mode,
+                            record_all_scanned=True,
+                        )
+                        if play_u:
+                            ho_u = evaluate_holdout_play_worth(
+                                bundle, u_sel["league"], play_u["line"], play_u["bet_side"],
+                                play_u["model_prob"] / 100.0, offered_odds=play_u["odds"], vig_margin=0.05,
+                            )
+                            tag_u = "Manual-Backfill PASS" if play_u["confidence_tier"] == "PASS" else "Manual-Backfill"
+                            rec_u = {
+                                "bet_source": "auto_pinnacle",
+                                "match_key": make_match_key(u_sel["league"], u_sel["match_date"], u_sel["home_team"], u_sel["away_team"]),
+                                "match_date": u_sel["match_date"],
+                                "kickoff_hkt": u_sel["match_date"],
+                                "league": u_sel["league"],
+                                "home_team": u_sel["home_team"],
+                                "away_team": u_sel["away_team"],
+                                "bet_side": play_u["bet_side"],
+                                "line": play_u["line"],
+                                "odds": play_u["odds"],
+                                "model_exp_corners": round(float(u_sel["mu_total"]), 2),
+                                "model_prob": play_u["model_prob"],
+                                "model_ev_pct": play_u["model_ev_pct"],
+                                "tg": round(float(u_sel["tg"]), 2),
+                                "sup": round(float(u_sel["sup"]), 2),
+                                "confidence_tier": play_u["confidence_tier"],
+                                "kelly_pct": play_u["kelly_pct"],
+                                "flat_stake": play_u["flat_stake"],
+                                "conf_stake": play_u["conf_stake"],
+                                "status": "Pending",
+                                "notes": (
+                                    f"{tag_u} (Real Odds) [Prod HC+AC] | "
+                                    f"H {float(u_sel['mu_home']):.2f}/A {float(u_sel['mu_away']):.2f} | "
+                                    f"κ̂={float(u_sel['kappa']):.1f} | {ho_u['worth_short']}"
+                                ),
+                            }
+                            res_lg = fetch_latest_results_fresh(u_sel["league"])
+                            upd_u = find_match_result_for_bet(pd.Series(rec_u), res_lg) or find_espn_result_for_bet(pd.Series(rec_u))
+                            if upd_u:
+                                rec_u.update(upd_u)
+                            cnt_u, msg_u = insert_bets([rec_u])
+                            if cnt_u > 0:
+                                st.session_state["t3_recover_report"]["uncached_missed"] = [
+                                    x for i, x in enumerate(uncached) if i != sel_u_idx
+                                ]
+                                st.success(msg_u)
+                                st.rerun()
+                            else:
+                                st.error(msg_u)
 
     if df_bets.empty:
         st.info("No bets recorded yet. Record manual HKJC bets or run the Auto Model Book scanner from Tab 1.")
