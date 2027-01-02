@@ -1578,16 +1578,33 @@ def _render_ledger_section(df_sub: pd.DataFrame, key_prefix: str, empty_msg: str
         return
 
     avail_leagues = sorted(df_sub["league"].dropna().astype(str).unique().tolist())
-    if len(avail_leagues) > 1:
-        sel_leagues = st.multiselect(
-            "Filter Leagues (updates P/L, ROI, charts & ledger below)",
-            avail_leagues,
-            default=avail_leagues,
-            key=f"ledger_lg_filter_{key_prefix}",
-        )
-        df_sub = df_sub[df_sub["league"].astype(str).isin(sel_leagues)].copy()
+    has_pass_rows = bool(
+        "confidence_tier" in df_sub.columns
+        and (df_sub["confidence_tier"].astype(str).str.upper() == "PASS").any()
+    )
+    if len(avail_leagues) > 1 or has_pass_rows:
+        flt_c1, flt_c2 = st.columns([3.0, 1.4])
+        with flt_c1:
+            if len(avail_leagues) > 1:
+                sel_leagues = st.multiselect(
+                    "Filter Leagues (updates P/L, ROI, charts & ledger below)",
+                    avail_leagues,
+                    default=avail_leagues,
+                    key=f"ledger_lg_filter_{key_prefix}",
+                )
+                df_sub = df_sub[df_sub["league"].astype(str).isin(sel_leagues)].copy()
+        with flt_c2:
+            if has_pass_rows:
+                hide_pass = st.checkbox(
+                    "Hide PASS rows (Only +EV Plays)",
+                    value=False,
+                    key=f"ledger_hide_pass_{key_prefix}",
+                    help="Auto Model Book records ALL scanned Big Five matches (including <3% EV PASS rows with $0 Conf Stake). Tick to isolate +EV plays only.",
+                )
+                if hide_pass:
+                    df_sub = df_sub[df_sub["confidence_tier"].astype(str).str.upper() != "PASS"].copy()
         if df_sub.empty:
-            st.info("Select at least one league above to view results.")
+            st.info("No bets match the active filters above.")
             return
 
     settled = df_sub[df_sub["status"].isin(["Win", "Loss", "Push"])].copy()

@@ -52,7 +52,7 @@ jobs:
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
-          HT_LEAGUES: "La Liga,Serie A,Bundesliga,EPL"
+          HT_LEAGUES: "La Liga,Serie A,Bundesliga,EPL,Ligue 1"
           BACKFILL_DAYS_BACK: ${{ github.event.inputs.days_back || '3' }}
           MAX_MATCHES_PER_RUN: ${{ github.event.inputs.max_matches || '160' }}
           AUTO_BACKFILL_TARGET: "1100"

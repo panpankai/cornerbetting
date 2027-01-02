@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-from db import bet_exists, insert_bets, load_bets, make_match_key
+from db import bet_exists, insert_bets, load_bets, load_hkjc_ht_poller_status, make_match_key
 from ht_ft import (
     build_ht_context_flags,
     compute_empirical_2h_share,
@@ -1098,11 +1098,42 @@ def render_tab_ht_validation(
     real_roi = evaluate_real_hkjc_ht_roi(df_ht, ht_bundle, min_ev_pct=3.0)
     st.markdown("---")
     st.markdown(f"**0. Real Live HKJC Half-Time ROI% Audit (ROI Gate: {hkjc_logged_n} / 100)**")
+
+    hb_row = load_hkjc_ht_poller_status()
+    if isinstance(hb_row, dict) and isinstance(hb_row.get("payload"), dict):
+        hb_ts = str(hb_row.get("scanned_at_hkt") or "—")
+        hb_p = hb_row["payload"]
+        hb_status = hb_p.get("http_status")
+        hb_err = str(hb_p.get("error") or "").strip()
+        hb_all = int(hb_p.get("all_matches") or 0)
+        hb_chl = int(hb_p.get("chl_total") or 0)
+        hb_ip = int(hb_p.get("big5_inplay") or 0)
+        hb_up = int(hb_p.get("big5_upcoming_watch") or 0)
+        hb_polls = int(hb_p.get("polls_in_run") or 0)
+        hb_saved = int(hb_p.get("saved_this_run") or 0)
+        if hb_status == 200:
+            st.caption(
+                f"🟢 **Auto HT Watcher Heartbeat:** Last check **{hb_ts}** · HKJC `HTTP 200 OK` "
+                f"({hb_all} matches, {hb_chl} CHL, {hb_ip} Big5 live, {hb_up} upcoming) · "
+                f"Polls: {hb_polls} · Saved last run: {hb_saved}"
+            )
+        else:
+            st.warning(
+                f"⚠️ **Auto HT Watcher Heartbeat ({hb_ts}):** HKJC returned `HTTP {hb_status}` "
+                f"({hb_err or 'blocked/error'}). GitHub runner IP may be blocked by HKJC — "
+                "use Tab 2's 1-click Save Checked button at Half-Time if needed."
+            )
+    else:
+        st.caption(
+            "⏳ **Auto HT Watcher Heartbeat:** Waiting for first run of `Smart Matchday HKJC Half-Time Watcher` "
+            "(runs 6×/day 19:05–05:05 HKT, or click **Run workflow** once in GitHub Actions to verify `HTTP 200`)."
+        )
+
     if real_roi["settled_n"] == 0:
         st.info(
             f"**{hkjc_logged_n} logged / 0 settled** live HKJC Half-Time snapshots so far. "
-            "Your automated 10-min GitHub poller (`11:00–22:50 UTC`, 0 API credits) captures live HKJC `HALFTIME` odds "
-            "across La Liga, Serie A, Bundesliga & EPL, and ESPN auto-settles FT corners right after full time. "
+            "Your automated Smart Matchday HKJC Half-Time Watcher (polls every 3 min during Big Five hours, 0 API credits) "
+            "captures live HKJC `HALFTIME` odds across all Big Five leagues, and ESPN auto-settles FT corners right after full time. "
             "Real Live HKJC ROI% will populate here automatically as soon as the first snapshot settles."
         )
     else:

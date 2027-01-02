@@ -1,13 +1,18 @@
-name: 10-Min Live HKJC Half-Time Snapshot (0 Credits)
+name: Smart Matchday HKJC Half-Time Watcher (0 Credits)
 
 on:
   schedule:
-    # Runs every 10 minutes during Big Five football hours (11:00-22:50 UTC, all 7 days).
-    # Zero pip install (Python 3 stdlib only, ~6s/run), 0 Odds API credits.
-    # Captures exact live HKJC HALFTIME CHL lines & odds into Supabase match_ht_ft_stats.
-    - cron: "*/10 11-22 * * *"
+    # 6 clean 2-hour matchday watcher sessions/day covering 11:05-23:00 UTC (19:05-07:00 HKT):
+    #   - Exits in ~5s on quiet days when no Big Five match is live or starting soon.
+    #   - On matchdays, stays alive polling HKJC every 3 minutes (115m + 15m HT grace) so GitHub
+    #     cron jitter/throttling never misses a 15-minute Half-Time break!
+    - cron: "5 11,13,15,17,19,21 * * *"
   workflow_dispatch:
     inputs:
+      watch_minutes:
+        description: "Minutes to stay watching (0 = instant single connectivity check, 115 = full matchday block)"
+        required: false
+        default: "0"
       dry_run:
         description: "Test HKJC connectivity without writing to Supabase (true/false)"
         required: false
@@ -23,17 +28,19 @@ concurrency:
 jobs:
   capture-ht-hkjc:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 145
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Capture live HKJC Half-Time CHL odds (zero-pip, 0 credits)
+      - name: Watch live HKJC Half-Time CHL odds (zero-pip, 0 credits)
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
-          HT_LEAGUES: "La Liga,Serie A,Bundesliga,EPL"
+          HT_LEAGUES: "La Liga,Serie A,Bundesliga,EPL,Ligue 1"
+          WATCH_MINUTES: ${{ github.event.inputs.watch_minutes || '115' }}
+          POLL_INTERVAL_SEC: "180"
           HKJC_SUSPENDED_RETRY_SEC: "25"
           DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
         run: python3 hkjc_ht_live_snapshot.py

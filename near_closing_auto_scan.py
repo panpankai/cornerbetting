@@ -17,6 +17,8 @@ from db import (
 from model import (
     HKT_TZ,
     LEAGUE_CONFIG,
+    PolyUNegBinCornerModel,
+    calculate_ev,
     evaluate_holdout_play_worth,
     extract_tg_sup,
     fetch_all_football_data,
@@ -27,6 +29,86 @@ from model import (
     pick_best_corner_play,
     train_polyu_bundle,
 )
+
+
+def pick_best_recordable_play(
+    mu_total: float,
+    kappa: float,
+    lines_dict: dict,
+    *,
+    min_ev_threshold: float = 3.0,
+    flat_unit: float = 100.0,
+    bankroll: float = 2000.0,
+    sizing_mode: str = "EV Tiers",
+    min_model_prob: float = 0.40,
+    record_all_scanned: bool = True,
+) -> dict | None:
+    """
+    First look for a genuine +EV half-line play via `pick_best_corner_play`.
+    When `record_all_scanned=True` and no +EV play clears `min_ev_threshold`, still return
+    the best half-line candidate labeled `confidence_tier='PASS'` (`conf_stake=0.0`,
+    `flat_stake=flat_unit`) so EVERY scanned Big Five match is permanently archived and
+    auto-settled in Tab 3 for future rule/filter analysis.
+    """
+    play = pick_best_corner_play(
+        mu_total,
+        kappa,
+        lines_dict,
+        min_ev_threshold=min_ev_threshold,
+        flat_unit=flat_unit,
+        bankroll=bankroll,
+        sizing_mode=sizing_mode,
+        min_model_prob=min_model_prob,
+        half_lines_only=True,
+    )
+    if play is not None or not record_all_scanned or not lines_dict:
+        return play
+
+    # Prefer liquid half-lines within |line - mu_total| <= 1.5, else closest half-line, else closest line
+    half_cands = []
+    any_cands = []
+    for line_val, info in sorted(lines_dict.items()):
+        ln = float(line_val)
+        is_half = abs((ln - 0.5) - round(ln - 0.5)) <= 1e-6
+        p_o, p_u, p_push = PolyUNegBinCornerModel.prob_ou(mu_total, kappa, ln)
+        dist = abs(ln - mu_total)
+        for side, prob, odds in (
+            ("Over", p_o, float(info["over"])),
+            ("Under", p_u, float(info["under"])),
+        ):
+            if odds <= 1.01:
+                continue
+            ev_pct = calculate_ev(prob, odds, p_push)
+            cand = {
+                "bet_side": side,
+                "line": ln,
+                "odds": odds,
+                "model_prob": round(prob * 100.0, 1),
+                "model_ev_pct": round(ev_pct, 2),
+                "confidence_tier": "PASS",
+                "kelly_pct": 0.0,
+                "flat_stake": round(float(flat_unit), 2),
+                "conf_stake": 0.0,
+                "source": info.get("source", "EU Market"),
+                "_in_band": 1 if (7.5 <= ln <= 13.5 and dist <= 1.5) else 0,
+                "_ev": ev_pct,
+                "_neg_dist": -dist,
+            }
+            if is_half:
+                half_cands.append(cand)
+            any_cands.append(cand)
+
+    pool = half_cands if half_cands else any_cands
+    if not pool:
+        return None
+    in_band = [c for c in pool if c["_in_band"] == 1]
+    if in_band:
+        best = max(in_band, key=lambda c: (c["_ev"], c["_neg_dist"]))
+    else:
+        best = max(pool, key=lambda c: (c["_neg_dist"], c["_ev"]))
+    for k in ("_in_band", "_ev", "_neg_dist"):
+        best.pop(k, None)
+    return best
 
 
 def _env_float(name: str, default: float) -> float:
@@ -119,9 +201,10 @@ def main() -> int:
     bankroll = _env_float("BANKROLL", 2000.0)
     sizing_mode = os.environ.get("SIZING_MODE", "EV Tiers").strip() or "EV Tiers"
     regions = os.environ.get("CORNER_REGIONS", "eu").strip() or "eu"
-    win_min_h = _env_float("WIN_MIN_HOURS", 0.25)
-    win_max_h = _env_float("WIN_MAX_HOURS", 2.50)
+    win_min_h = _env_float("WIN_MIN_HOURS", 0.15)
+    win_max_h = _env_float("WIN_MAX_HOURS", 3.50)
     skip_red = _env_bool("SKIP_LOW_SIGNAL_LEAGUES", False)
+    record_all_scanned = _env_bool("RECORD_ALL_SCANNED", True)
     max_event_calls = _env_int("MAX_EVENT_CALLS_PER_RUN", 15)
     min_remaining_credits = _env_int("MIN_REMAINING_CREDITS", 100)
 
@@ -272,7 +355,7 @@ def main() -> int:
             new_scans_by_mk[mk] = base_snap
             continue
 
-        play = pick_best_corner_play(
+        play = pick_best_recordable_play(
             pred["mu_total"],
             pred["kappa"],
             c_data["lines"],
@@ -281,13 +364,14 @@ def main() -> int:
             bankroll=bankroll,
             sizing_mode=sizing_mode,
             min_model_prob=min_prob,
-            half_lines_only=True,
+            record_all_scanned=record_all_scanned,
         )
         if not play:
-            print(f"  - {h_team} vs {a_team} ({hrs_away:.2f}h pre-KO): PASS (Exp {pred['mu_total']:.2f}, κ̂ {pred['kappa']:.1f})")
+            print(f"  - {h_team} vs {a_team} ({hrs_away:.2f}h pre-KO): NO VALID LINE (Exp {pred['mu_total']:.2f}, κ̂ {pred['kappa']:.1f})")
             new_scans_by_mk[mk] = base_snap
             continue
 
+        is_pass_row = (play["confidence_tier"] == "PASS")
         ho_auto = evaluate_holdout_play_worth(
             bundle,
             lg,
@@ -298,9 +382,10 @@ def main() -> int:
             vig_margin=0.05,
         )
         base_snap["best_play"] = play
-        base_snap["decision"] = "BET"
+        base_snap["decision"] = "PASS" if is_pass_row else "BET"
         new_scans_by_mk[mk] = base_snap
 
+        note_prefix = "Auto-Close PASS" if is_pass_row else "Auto-Close"
         to_insert.append({
             "bet_source": "auto_pinnacle",
             "match_key": mk,
@@ -323,20 +408,21 @@ def main() -> int:
             "conf_stake": play["conf_stake"],
             "status": "Pending",
             "notes": (
-                f"Auto-Close ({play['source']}, {hrs_away:.1f}h pre-KO) [Prod HC+AC] | "
+                f"{note_prefix} ({play['source']}, {hrs_away:.1f}h pre-KO) [Prod HC+AC] | "
                 f"H {pred['mu_home']:.2f}/A {pred['mu_away']:.2f} | κ̂={pred['kappa']:.1f} | {ho_auto['worth_short']}"
             ),
         })
+        tag_log = "LOG-PASS" if is_pass_row else "LOG-+EV "
         print(
-            f"  + LOG {h_team} vs {a_team} ({hrs_away:.2f}h pre-KO): {play['bet_side']} {play['line']} @ {play['odds']:.2f} "
-            f"({play['model_ev_pct']:+.2f}% EV, P={play['model_prob']:.1f}%, {ho_auto['worth_short']})"
+            f"  + {tag_log} {h_team} vs {a_team} ({hrs_away:.2f}h pre-KO): {play['bet_side']} {play['line']} @ {play['odds']:.2f} "
+            f"({play['model_ev_pct']:+.2f}% EV, P={play['model_prob']:.1f}%, tier={play['confidence_tier']}, {ho_auto['worth_short']})"
         )
 
     if to_insert:
         cnt, msg = insert_bets(to_insert)
         print(f"[INSERT] {msg} (count={cnt})")
     else:
-        print("[INSERT] No new +EV near-closing auto bets triggered.")
+        print("[INSERT] No new near-closing matches to record.")
 
     # Merge newly scanned matches into cached corner_scans (preserving fixtures_by_league untouched)
     if new_scans_by_mk:

@@ -541,3 +541,24 @@ def save_hkjc_prematch_cache(odds_map: dict, updated_at_hkt: str) -> tuple[bool,
         return False, f"HKJC cache save failed ({resp.status_code}): {resp.text[:180]}"
     except Exception as e:
         return False, f"HKJC cache save error: {e}"
+
+
+def load_hkjc_ht_poller_status() -> dict | None:
+    """Load the latest automated HKJC Half-Time watcher heartbeat from fixture_scan_cache."""
+    url, key = _get_supabase_creds()
+    if not url or not key:
+        return None
+    try:
+        resp = requests.get(
+            f"{url}/rest/v1/{CACHE_TABLE}",
+            headers=_headers(key),
+            params={"id": "eq.hkjc_ht_poller_status", "select": "scanned_at_hkt,payload"},
+            timeout=10,
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            if data and isinstance(data[0], dict):
+                return data[0]
+    except Exception:
+        pass
+    return None

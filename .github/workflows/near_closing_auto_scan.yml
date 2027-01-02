@@ -1,11 +1,12 @@
-name: 2-Hourly Near-Closing Auto Book & HKJC Snapshot
+name: Hourly Near-Closing Auto Book & HKJC Snapshot
 
 on:
   schedule:
-    # Runs every 2 hours (at :15) in a single runner to save private-repo GitHub Actions minutes (~360 min/mo saved):
+    # Runs every 1 hour (at :15) with a 0.15h-3.50h pre-KO window so even 1-2 skipped GitHub crons never miss a match:
     #   1) Captures pre-match HKJC CHL odds to Supabase (0 Odds API credits).
-    #   2) Fast-exits (0 credits) or scans 0.25h-2.50h near-closing EU corner odds (1 credit/match) for Auto Model Book.
-    - cron: "15 */2 * * *"
+    #   2) Fast-exits (0 credits) or scans near-closing EU corner odds (1 credit/match, strictly deduped)
+    #      and logs ALL scanned Big Five matches (+EV tiers + PASS rows) into Tab 3 Auto Model Book.
+    - cron: "15 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -53,9 +54,10 @@ jobs:
           BANKROLL: "2000.0"
           SIZING_MODE: "EV Tiers"
           CORNER_REGIONS: "eu"
-          WIN_MIN_HOURS: "0.25"
-          WIN_MAX_HOURS: "2.50"
+          WIN_MIN_HOURS: "0.15"
+          WIN_MAX_HOURS: "3.50"
           SKIP_LOW_SIGNAL_LEAGUES: "false"
+          RECORD_ALL_SCANNED: "true"
           MAX_EVENT_CALLS_PER_RUN: "15"
           MIN_REMAINING_CREDITS: "100"
         run: python near_closing_auto_scan.py
